@@ -1,0 +1,56 @@
+{
+  "name": "agy-ghost",
+  "version": "1.0.0",
+  "description": "Clean-room Apache-2.0 Gemini Helium inline composer predictor for Google Antigravity",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/arthurbkeller/agy-ghost#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arthurbkeller/agy-ghost.git"
+  },
+  "bugs": {
+    "url": "https://github.com/arthurbkeller/agy-ghost/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "gemini-helium",
+    "composer-prediction",
+    "ghost-text",
+    "mcp-app",
+    "ai-developer-tools"
+  ],
+  "files": [
+    "adapters/",
+    "assets/",
+    "bin/",
+    "packages/",
+    "rfc/",
+    "scripts/",
+    "sidecars/",
+    "hooks.json",
+    "mcp_config.json",
+    "plugin.json",
+    "README.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "agy-ghost": "./bin/agy-ghost.mjs"
+  },
+  "exports": {
+    ".": "./packages/engine/index.mjs",
+    "./core": "./packages/core/index.mjs",
+    "./engine": "./packages/engine/index.mjs"
+  },
+  "scripts": {
+    "check": "node -e \"import('node:fs').then(async fs=>{const path=await import('node:path');const cp=await import('node:child_process');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));if(Object.keys(pkg.dependencies||{}).length)throw new Error('Zero runtime dependencies required');const coreDir='packages/core';const coreFiles=fs.readdirSync(coreDir).filter(f=>f.endsWith('.mjs'));const coreLoc=coreFiles.reduce((n,f)=>n+fs.readFileSync(path.join(coreDir,f),'utf8').split(/\\r?\\n/).length,0);if(coreLoc>=400)throw new Error('packages/core LOC '+coreLoc+' exceeds <400 cap');const walk=d=>fs.existsSync(d)?fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):(/\\.m?js$/.test(e.name)?[path.join(d,e.name)]:[])):[];const files=['packages','adapters','bin','scripts','sidecars','tests'].flatMap(walk);for(const f of files){const r=cp.spawnSync(process.execPath,['--check',f],{encoding:'utf8'});if(r.status!==0)throw new Error(f+': '+(r.stderr||r.stdout));}console.log('OK: checked '+files.length+' JS files, packages/core LOC='+coreLoc+' (<400), 0 runtime deps');})\"",
+    "test": "node --test tests/*.test.mjs",
+    "eval": "node packages/eval/runner.mjs"
+  }
+}
