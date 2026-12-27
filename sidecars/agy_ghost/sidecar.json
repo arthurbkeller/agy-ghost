@@ -1,0 +1,7 @@
+{
+  "display_name": "Agy Ghost Predictor",
+  "description": "Headless Gemini Helium prediction sidecar (zero ConversationService injection, loopback authenticated hook receiver).",
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "on-failure"
+}

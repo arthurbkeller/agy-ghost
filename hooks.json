@@ -1,0 +1,18 @@
+{
+  "agy-ghost": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-notify.mjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-notify.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

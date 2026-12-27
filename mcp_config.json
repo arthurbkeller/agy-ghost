@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agy-ghost": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/adapters/mcp-sidepane/mcp-server.mjs"],
+      "env": {
+        "AGY_GHOST_STATE_DIR": "${PLUGIN_DATA}",
+        "AGY_GHOST_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "agy-ghost",
+  "displayName": "Agy Ghost",
+  "version": "1.0.0",
+  "description": "Independent zero-dependency Gemini Helium composer predictor and experimental MCP App Side Pane for Google Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Ghost Predictions to draft a follow-up for this conversation"
+  ],
+  "author": {
+    "name": "Arthur Keller",
+    "url": "https://github.com/arthurbkeller"
+  },
+  "homepage": "https://github.com/arthurbkeller/agy-ghost",
+  "repository": "https://github.com/arthurbkeller/agy-ghost"
+}

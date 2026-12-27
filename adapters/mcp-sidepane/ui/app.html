@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agy Ghost Predictions</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f6f8fa);
+      --bg-tertiary: var(--color-background-tertiary, #eef1f5);
+      --fg-primary: var(--color-text-primary, #1f2328);
+      --fg-secondary: var(--color-text-secondary, #59636e);
+      --fg-tertiary: var(--color-text-tertiary, #7a838e);
+      --border-primary: var(--color-border-primary, #d0d7de);
+      --border-secondary: var(--color-border-secondary, #e5e9ef);
+      --accent: var(--color-text-info, #0969da);
+      --accent-bg: var(--color-background-info, #ddf4ff);
+      --danger: var(--color-text-danger, #cf222e);
+      --success: var(--color-text-success, #1a7f37);
+      --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-primary: var(--color-background-primary, #14171c);
+      --bg-secondary: var(--color-background-secondary, #1c2128);
+      --bg-tertiary: var(--color-background-tertiary, #262c36);
+      --fg-primary: var(--color-text-primary, #e6edf3);
+      --fg-secondary: var(--color-text-secondary, #9198a1);
+      --fg-tertiary: var(--color-text-tertiary, #6e7681);
+      --border-primary: var(--color-border-primary, #30363d);
+      --border-secondary: var(--color-border-secondary, #21262d);
+      --accent: var(--color-text-info, #58a6ff);
+      --accent-bg: var(--color-background-info, rgba(56, 139, 253, 0.16));
+      --danger: var(--color-text-danger, #f85149);
+      --success: var(--color-text-success, #3fb950);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg-primary);
+      color: var(--fg-primary);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .stack { display: flex; flex-direction: column; gap: 10px; }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+    header h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--fg-secondary);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .pill.ok { color: var(--success); }
+    .pill.err { color: var(--danger); }
+
+    .card {
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      background: var(--bg-secondary);
+      padding: 10px;
+    }
+
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--fg-secondary);
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    select, textarea, button {
+      font-family: inherit;
+      font-size: 12.5px;
+    }
+
+    select {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--fg-primary);
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .seg-btn {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--fg-secondary);
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--accent-bg);
+      color: var(--fg-primary);
+      font-weight: 600;
+    }
+
+    .seg-sub {
+      display: block;
+      font-size: 10.5px;
+      font-weight: 400;
+      color: var(--fg-secondary);
+      margin-top: 2px;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 76px;
+      resize: vertical;
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--fg-primary);
+      line-height: 1.45;
+    }
+
+    button.primary, button.secondary {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    button.secondary {
+      background: var(--bg-primary);
+      color: var(--fg-primary);
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .meta {
+      font-size: 11.5px;
+      color: var(--fg-secondary);
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--fg-tertiary);
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="stack">
+    <header class="row-between">
+      <h1>Ghost Predictions</h1>
+      <span id="status-pill" class="pill">Connecting…</span>
+    </header>
+
+    <section class="card stack" aria-label="Conversation binding">
+      <div class="row-between">
+        <label for="conv-select" style="margin:0;">Prediction Source Conversation (This View)</label>
+        <button id="refresh-convs-btn" class="secondary" type="button">Refresh</button>
+      </div>
+      <select id="conv-select" aria-label="Select prediction source conversation for this view">
+        <option value="">Select a conversation…</option>
+      </select>
+      <div class="hint">
+        Per-view source binding: choose which chat transcript to predict from. Send always targets the chat that owns this side pane.
+      </div>
+    </section>
+
+    <section class="card stack" aria-label="Safety profile">
+      <label style="margin:0;">Safety Profile</label>
+      <div class="segmented" role="group" aria-label="Safety profile selector">
+        <button id="prof-constrained" class="seg-btn" type="button" aria-pressed="true">
+          constrained-open
+          <span class="seg-sub">Repo-grounded English + safety gate</span>
+        </button>
+        <button id="prof-strict" class="seg-btn" type="button" aria-pressed="false">
+          strict-catalog
+          <span class="seg-sub">Fixed allowlist of developer follow-ups</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="card stack" aria-label="Edit and Send Quick Composer">
+      <div class="row-between">
+        <label for="draft-input" style="margin:0;">Edit &amp; Send Quick Composer</label>
+        <div class="row">
+          <button id="cancel-btn" class="secondary hidden" type="button">Cancel</button>
+          <button id="predict-btn" class="secondary" type="button">Predict Next</button>
+        </div>
+      </div>
+      <textarea
+        id="draft-input"
+        placeholder="Select a conversation and click Predict Next. Review or edit before sending."
+      ></textarea>
+      <div id="prediction-meta" class="meta">Experimental Zero-CDP Side Pane · Predictions never auto-send.</div>
+      <div class="row">
+        <button id="send-btn" class="primary" type="button" disabled>Send to Owning Chat</button>
+        <button id="context-btn" class="secondary" type="button" disabled>Attach Context</button>
+        <button id="copy-btn" class="secondary" type="button" disabled>Copy</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function initAgyGhostMcpApp() {
+      'use strict';
+
+      const viewId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? 'view-' + crypto.randomUUID()
+          : 'view-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+
+      const els = {
+        statusPill: document.getElementById('status-pill'),
+        convSelect: document.getElementById('conv-select'),
+        refreshConvsBtn: document.getElementById('refresh-convs-btn'),
+        profConstrained: document.getElementById('prof-constrained'),
+        profStrict: document.getElementById('prof-strict'),
+        cancelBtn: document.getElementById('cancel-btn'),
+        predictBtn: document.getElementById('predict-btn'),
+        draftInput: document.getElementById('draft-input'),
+        predictionMeta: document.getElementById('prediction-meta'),
+        sendBtn: document.getElementById('send-btn'),
+        contextBtn: document.getElementById('context-btn'),
+        copyBtn: document.getElementById('copy-btn'),
+      };
+
+      const RPC_TIMEOUT_DEFAULT_MS =
+        typeof window.__AGY_GHOST_RPC_TIMEOUT_MS === 'number' ? window.__AGY_GHOST_RPC_TIMEOUT_MS : 10000;
+      const RPC_TIMEOUT_PREDICT_MS =
+        typeof window.__AGY_GHOST_PREDICT_TIMEOUT_MS === 'number' ? window.__AGY_GHOST_PREDICT_TIMEOUT_MS : 40000;
+
+      const state = {
+        connected: false,
+        hostCapabilities: {},
+        boundConversationId: '',
+        safetyProfile: 'constrained-open',
+        profileLocked: false,
+        conversations: [],
+        inflightToolCall: false,
+        queuedToolCall: null,
+        predicting: false,
+        predictSeq: 0,
+        activePredictCid: '',
+        draftRevision: 0,
+        sending: false,
+      };
+
+      // --- Host Theme Sync (SEP-1865 / Antigravity standard tokens) ---
+      function applyDocumentTheme(theme) {
+        const normalized = theme === 'dark' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = normalized;
+        document.documentElement.style.colorScheme = normalized;
+      }
+
+      function applyHostStyleVariables(variables) {
+        if (!variables || typeof variables !== 'object') return;
+        const rootStyle = document.documentElement.style;
+        for (const [key, value] of Object.entries(variables)) {
+          if (typeof key === 'string' && key.startsWith('--') && typeof value === 'string') {
+            rootStyle.setProperty(key, value);
+          }
+        }
+      }
+
+      // --- Minimal JSON-RPC 2.0 postMessage bridge (SEP-1865) ---
+      let rpcId = 1;
+      const pendingRpc = new Map();
+
+      function sendRpcRequest(method, params, timeoutMs = RPC_TIMEOUT_DEFAULT_MS) {
+        const id = rpcId++;
+        return new Promise((resolve, reject) => {
+          const timer =
+            timeoutMs > 0
+              ? setTimeout(() => {
+                  if (pendingRpc.has(id)) {
+                    pendingRpc.delete(id);
+                    reject(new Error(`${method} timed out after ${timeoutMs}ms`));
+                  }
+                }, timeoutMs)
+              : null;
+          pendingRpc.set(id, { resolve, reject, method, timer });
+          window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+        });
+      }
+
+      function sendRpcNotification(method, params) {
+        window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+      }
+
+      // Enforce hard cap of 1 in-flight tools/call per view (with bounded timeout recovery).
+      async function callServerTool(name, args, timeoutMs = RPC_TIMEOUT_DEFAULT_MS) {
+        if (state.inflightToolCall) {
+          return new Promise((resolve, reject) => {
+            if (state.queuedToolCall) {
+              state.queuedToolCall.reject(new Error('Superseded by newer request'));
+            }
+            state.queuedToolCall = { name, args, timeoutMs, resolve, reject };
+          });
+        }
+        state.inflightToolCall = true;
+        try {
+          const result = await sendRpcRequest('tools/call', { name, arguments: args || {} }, timeoutMs);
+          return result;
+        } finally {
+          state.inflightToolCall = false;
+          const next = state.queuedToolCall;
+          state.queuedToolCall = null;
+          if (next) {
+            callServerTool(next.name, next.args, next.timeoutMs).then(next.resolve, next.reject);
+          }
+        }
+      }
+
+      function setStatus(text, tone) {
+        els.statusPill.textContent = text;
+        els.statusPill.className = 'pill' + (tone ? ' ' + tone : '');
+      }
+
+      function syncActionButtons() {
+        const hasDraft = els.draftInput.value.trim().length > 0;
+        const canMessage = Boolean(state.hostCapabilities && state.hostCapabilities.message);
+        const canContext = Boolean(state.hostCapabilities && state.hostCapabilities.updateModelContext);
+        els.sendBtn.classList.toggle('hidden', !canMessage);
+        els.contextBtn.classList.toggle('hidden', !canContext);
+        els.sendBtn.disabled = state.sending || !hasDraft || !canMessage;
+        els.contextBtn.disabled = !hasDraft || !canContext;
+        els.copyBtn.disabled = !hasDraft;
+        els.predictBtn.disabled = !state.boundConversationId || state.predicting;
+        els.cancelBtn.classList.toggle('hidden', !state.predicting);
+      }
+
+      function renderConversations(list, preferredId) {
+        state.conversations = Array.isArray(list) ? list : [];
+        const current = els.convSelect.value || state.boundConversationId;
+        els.convSelect.innerHTML = '';
+
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent =
+          state.conversations.length > 0 ? 'Select a conversation…' : 'No Desktop conversations indexed yet';
+        els.convSelect.appendChild(placeholder);
+
+        for (const item of state.conversations) {
+          const opt = document.createElement('option');
+          opt.value = item.conversationId;
+          const label = item.label || item.conversationId.slice(0, 12);
+          opt.textContent = item.workspaceName ? `${label} (${item.workspaceName})` : label;
+          els.convSelect.appendChild(opt);
+        }
+
+        const candidate = preferredId || current;
+        if (candidate && state.conversations.some((c) => c.conversationId === candidate)) {
+          state.boundConversationId = candidate;
+          els.convSelect.value = candidate;
+        } else {
+          state.boundConversationId = '';
+          els.convSelect.value = '';
+        }
+        syncActionButtons();
+      }
+
+      function setProfileUi(profile, { lock = false } = {}) {
+        state.safetyProfile = profile === 'strict-catalog' ? 'strict-catalog' : 'constrained-open';
+        if (lock) state.profileLocked = true;
+        els.profConstrained.setAttribute('aria-pressed', String(state.safetyProfile === 'constrained-open'));
+        els.profStrict.setAttribute('aria-pressed', String(state.safetyProfile === 'strict-catalog'));
+      }
+
+      function applyStructuredPayload(data, meta = {}) {
+        if (!data || typeof data !== 'object') return;
+        const { fromInitialTool = false, predictCtx = null } = meta;
+        if (data.safetyProfile && (!state.profileLocked || fromInitialTool)) {
+          setProfileUi(data.safetyProfile, { lock: fromInitialTool });
+        }
+        if (Array.isArray(data.conversations)) {
+          renderConversations(data.conversations, !state.boundConversationId ? data.conversationId : '');
+        }
+        if (typeof data.suggestion === 'string' || typeof data.status === 'string') {
+          if (predictCtx) {
+            const stale =
+              predictCtx.seq !== state.predictSeq ||
+              predictCtx.conversationId !== state.boundConversationId ||
+              predictCtx.safetyProfile !== state.safetyProfile ||
+              predictCtx.draftRevision !== state.draftRevision;
+            if (stale) return;
+          }
+          if (data.status === 'error') {
+            els.predictionMeta.textContent = data.reason
+              ? `Prediction error: ${data.reason}`
+              : 'Prediction failed.';
+            setStatus('Error', 'err');
+          } else if (data.status === 'canceled') {
+            els.predictionMeta.textContent = 'Prediction canceled.';
+            setStatus('Canceled', '');
+          } else if (data.suggestion) {
+            els.draftInput.value = data.suggestion;
+            state.draftRevision++;
+            const cacheTag = data.cached ? 'cached' : `${data.latencyMs || 0}ms`;
+            els.predictionMeta.textContent =
+              `Model: ${data.model || 'gemini-helium-low'} · ${data.safetyProfile || state.safetyProfile} · ${cacheTag}`;
+            setStatus('Ready', 'ok');
+          } else {
+            els.predictionMeta.textContent =
+              data.reason ? `Suppressed (NONE): ${data.reason}` : 'No confident follow-up (NONE).';
+            setStatus('NONE', '');
+          }
+          syncActionButtons();
+        }
+      }
+
+      async function refreshConversations() {
+        setStatus('Loading…', '');
+        try {
+          const res = await callServerTool('ghost_list_conversations', { viewId });
+          applyStructuredPayload(res && res.structuredContent);
+          if (!state.predicting) setStatus('Ready', 'ok');
+        } catch (err) {
+          setStatus('Error', 'err');
+          els.predictionMeta.textContent = String(err && err.message ? err.message : err);
+        }
+      }
+
+      async function runPrediction() {
+        if (!state.boundConversationId) return;
+        const seq = ++state.predictSeq;
+        const predictCtx = {
+          seq,
+          conversationId: state.boundConversationId,
+          safetyProfile: state.safetyProfile,
+          draftRevision: state.draftRevision,
+        };
+        state.predicting = true;
+        state.activePredictCid = state.boundConversationId;
+        syncActionButtons();
+        setStatus('Predicting…', '');
+        els.predictionMeta.textContent = 'Running Gemini Helium prediction (tool-free)…';
+        try {
+          const res = await callServerTool(
+            'ghost_predict',
+            {
+              viewId,
+              conversationId: predictCtx.conversationId,
+              safetyProfile: predictCtx.safetyProfile,
+            },
+            RPC_TIMEOUT_PREDICT_MS,
+          );
+          if (seq === state.predictSeq) {
+            state.predicting = false;
+            state.activePredictCid = '';
+          }
+          applyStructuredPayload(res && res.structuredContent, { predictCtx });
+        } catch (err) {
+          if (seq === state.predictSeq) {
+            state.predicting = false;
+            state.activePredictCid = '';
+            setStatus('Error', 'err');
+            els.predictionMeta.textContent = String(err && err.message ? err.message : err);
+          }
+        } finally {
+          syncActionButtons();
+        }
+      }
+
+      async function cancelPrediction() {
+        const cid = state.activePredictCid || state.boundConversationId;
+        state.predictSeq++;
+        state.predicting = false;
+        state.activePredictCid = '';
+        setStatus('Canceled', '');
+        els.predictionMeta.textContent = 'Prediction canceled.';
+        syncActionButtons();
+        if (cid) {
+          try {
+            await sendRpcRequest(
+              'tools/call',
+              { name: 'ghost_cancel', arguments: { viewId, conversationId: cid } },
+              3000,
+            );
+          } catch {}
+        }
+      }
+
+      // Register message listener BEFORE sending ui/initialize.
+      window.addEventListener('message', (event) => {
+        if (event.source !== window.parent) return;
+        const msg = event.data;
+        if (!msg || msg.jsonrpc !== '2.0') return;
+
+        if (msg.id !== undefined && msg.method === 'ping') {
+          window.parent.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+          return;
+        }
+
+        if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
+          const entry = pendingRpc.get(msg.id);
+          if (!entry) return;
+          pendingRpc.delete(msg.id);
+          if (entry.timer) clearTimeout(entry.timer);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'MCP host error'));
+          else entry.resolve(msg.result);
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/host-context-changed') {
+          const ctx = msg.params || {};
+          if (ctx.theme) applyDocumentTheme(ctx.theme);
+          if (ctx.styles && ctx.styles.variables) applyHostStyleVariables(ctx.styles.variables);
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/tool-input') {
+          const args = (msg.params && msg.params.arguments) || {};
+          if (args.conversationId && !state.boundConversationId) {
+            state.boundConversationId = String(args.conversationId);
+          }
+          if (args.safetyProfile) setProfileUi(args.safetyProfile, { lock: true });
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/tool-result') {
+          applyStructuredPayload(msg.params && msg.params.structuredContent, { fromInitialTool: true });
+          if (!state.predicting) setStatus('Ready', 'ok');
+          return;
+        }
+
+        if (msg.method === 'ui/notifications/tool-cancelled') {
+          state.predictSeq++;
+          state.predicting = false;
+          state.activePredictCid = '';
+          setStatus('Canceled', '');
+          syncActionButtons();
+        }
+      });
+
+      // UI event listeners
+      els.convSelect.addEventListener('change', () => {
+        state.boundConversationId = els.convSelect.value;
+        state.predictSeq++;
+        state.predicting = false;
+        state.activePredictCid = '';
+        syncActionButtons();
+      });
+
+      els.refreshConvsBtn.addEventListener('click', () => {
+        refreshConversations();
+      });
+
+      els.profConstrained.addEventListener('click', async () => {
+        setProfileUi('constrained-open', { lock: true });
+        state.predictSeq++;
+        try {
+          await callServerTool('ghost_set_profile', { viewId, safetyProfile: 'constrained-open' });
+        } catch {}
+      });
+
+      els.profStrict.addEventListener('click', async () => {
+        setProfileUi('strict-catalog', { lock: true });
+        state.predictSeq++;
+        try {
+          await callServerTool('ghost_set_profile', { viewId, safetyProfile: 'strict-catalog' });
+        } catch {}
+      });
+
+      els.predictBtn.addEventListener('click', () => {
+        runPrediction();
+      });
+
+      els.cancelBtn.addEventListener('click', () => {
+        cancelPrediction();
+      });
+
+      els.draftInput.addEventListener('input', () => {
+        state.draftRevision++;
+        syncActionButtons();
+      });
+
+      els.sendBtn.addEventListener('click', async () => {
+        if (state.sending) return;
+        const text = els.draftInput.value.trim();
+        if (!text || !state.hostCapabilities.message) return;
+        const submittedRev = state.draftRevision;
+        state.sending = true;
+        syncActionButtons();
+        try {
+          await sendRpcRequest('ui/message', {
+            role: 'user',
+            content: [{ type: 'text', text }],
+          });
+          if (state.draftRevision === submittedRev) {
+            els.draftInput.value = '';
+            state.draftRevision++;
+          }
+          els.predictionMeta.textContent = 'Sent to owning conversation.';
+        } catch (err) {
+          els.predictionMeta.textContent = `Send failed: ${err.message || err}`;
+        } finally {
+          state.sending = false;
+          syncActionButtons();
+        }
+      });
+
+      els.contextBtn.addEventListener('click', async () => {
+        const text = els.draftInput.value.trim();
+        if (!text || !state.hostCapabilities.updateModelContext) return;
+        try {
+          await sendRpcRequest('ui/update-model-context', {
+            content: [
+              {
+                type: 'text',
+                text,
+                _meta: {
+                  'com.google.antigravity/ui': {
+                    label: 'Ghost Draft',
+                    description: 'Edited follow-up from Agy Ghost Side Pane',
+                  },
+                },
+              },
+            ],
+          });
+          els.predictionMeta.textContent = 'Attached as context pill for your next message.';
+        } catch (err) {
+          els.predictionMeta.textContent = `Attach failed: ${err.message || err}`;
+        }
+      });
+
+      els.copyBtn.addEventListener('click', async () => {
+        const text = els.draftInput.value.trim();
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          els.predictionMeta.textContent = 'Copied draft to clipboard.';
+        } catch {
+          els.draftInput.select();
+          els.predictionMeta.textContent = 'Selected draft text for copy.';
+        }
+      });
+
+      // Connect to MCP Apps host
+      (async function connect() {
+        try {
+          const initResult = await sendRpcRequest('ui/initialize', {
+            appInfo: { name: 'agy-ghost', version: '1.0.0' },
+            appCapabilities: {},
+            protocolVersion: '2026-01-26',
+          });
+          state.connected = true;
+          state.hostCapabilities = (initResult && initResult.hostCapabilities) || {};
+          const ctx = (initResult && initResult.hostContext) || {};
+          if (ctx.theme) applyDocumentTheme(ctx.theme);
+          if (ctx.styles && ctx.styles.variables) applyHostStyleVariables(ctx.styles.variables);
+          sendRpcNotification('ui/notifications/initialized', {});
+          syncActionButtons();
+          setStatus('Ready', 'ok');
+          if (state.conversations.length === 0) {
+            await refreshConversations();
+          }
+        } catch (err) {
+          setStatus('Offline', 'err');
+          els.predictionMeta.textContent = `Host bridge unavailable: ${err && err.message ? err.message : err}`;
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>
