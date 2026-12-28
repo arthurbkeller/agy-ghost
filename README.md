@@ -6,11 +6,19 @@
 [![Node.js >=22.13](https://img.shields.io/badge/node-%3E%3D22.13-339933.svg)](./package.json)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](./package.json)
 
+![agy-ghost: Inline next-step ghost predictions for Google Antigravity](docs/assets/agy-ghost-hero-dark.png)
+
 Independent, zero-runtime-dependency **Gemini Helium (`gemini-helium-low`)** inline composer predictor for **Google Antigravity Desktop**, paired with an experimental zero-CDP MCP App Side Pane and an upstream Host API RFC ([`com.google.antigravity/composer-ghost` v1](./rfc/com-google-antigravity-composer-ghost.md)) addressing [`google-antigravity/antigravity-cli#1280`](https://github.com/google-antigravity/antigravity-cli/issues/1280) and [`#2367`](https://github.com/google-antigravity/antigravity-cli/issues/2367).
 
 - **Inline ghost text for Antigravity Desktop (macOS-verified, opt-in localhost CDP):** Dimmed 2-line ghost predictions inside Antigravity's native Lexical composer, an estimated `Loading ghost prediction… XX%` indicator (capped at `96%`, with a brief clickable `[↻]` timeout retry notice), and clickable `↓ 1/3` + `→` badges across chats with cached restore on chat switch (no extra prediction call) and persistent restore if you delete your draft back to empty. Press bare **`ArrowRight` (`→`)** or **`Tab`** to populate an editable draft (**never auto-sends**), bare **`↓`** (or **`Option+←/→`**) to cycle up to 3 ranked angles, `Enter` to send normally, or `Esc` to dismiss. Automatically yields whenever Antigravity's native `[data-testid="suggested-input-tab-badge"]` appears.
 - **Experimental Zero-CDP MCP App Side Pane:** Independent plugin built on Antigravity's MCP Apps (`aux_pane`) interface with per-view prediction source binding, `PreInvocation`/`Stop` hooks, and an **Edit & Send** Quick Composer (`Send to Owning Chat` always targets the chat that owns the side pane). Not yet field-tested inside live Antigravity Desktop.
 - **Zero External npm Dependencies:** Pure Node.js `>=22.13` built-ins (`WebSocket`, `fetch`, `crypto`, `node:test`), `<400 LOC` pure core (`packages/core/`), Apache-2.0 licensed.
+
+## Live Runtime Demo
+
+![agy-ghost inline composer demo: pulsing progress, 3-way angle cycling, editable draft](docs/assets/agy-ghost-demo.gif)
+
+*Rendered directly from [`adapters/desktop-cdp/composer-ghost.js`](./adapters/desktop-cdp/composer-ghost.js) on a synthetic turn: pulsing `Loading ghost prediction… XX%` -> bare `↓` cycling through 3 ranked angles (`↓ 1/3`..`3/3`) -> bare `→` populating an editable draft without auto-sending.*
 
 ## Support & Verification Status (`v1.0.0`)
 
