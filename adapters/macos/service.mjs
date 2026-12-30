@@ -128,7 +128,7 @@ export function buildLaunchAgentPlist({
     '  <key>ThrottleInterval</key>',
     '  <integer>5</integer>',
     '  <key>ProcessType</key>',
-    '  <string>Background</string>',
+    '  <string>Standard</string>',
     '  <key>StandardOutPath</key>',
     `  <string>${escapeXml(logPath)}</string>`,
     '  <key>StandardErrorPath</key>',

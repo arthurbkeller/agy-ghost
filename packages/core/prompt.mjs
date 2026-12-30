@@ -100,9 +100,9 @@ function normalizeRole(turn) {
 }
 
 export function projectTailV1(input, opts = {}) {
-  const maxTurns = opts.maxTurns ?? 6;
-  const maxUserChars = opts.maxUserChars ?? 600;
-  const maxAssistantChars = opts.maxAssistantChars ?? 1600;
+  const maxTurns = opts.maxTurns ?? 4;
+  const maxUserChars = opts.maxUserChars ?? 400;
+  const maxAssistantChars = opts.maxAssistantChars ?? 1100;
   const rawTurns = Array.isArray(input)
     ? input
     : Array.isArray(input?.turns)
@@ -138,7 +138,7 @@ export function projectTailV1(input, opts = {}) {
   const language = sample.length > 0 && nonAscii / sample.length > 0.2 ? 'match-conversation' : 'en';
   const rawGoal = opts.openingGoal ?? (!Array.isArray(input) ? input?.openingGoal : '') ?? '';
   const rawProj = opts.projectName ?? (!Array.isArray(input) ? input?.projectName : '') ?? '';
-  const openingGoal = rawGoal ? sanitizeProse(rawGoal, 500).text : '';
+  const openingGoal = rawGoal ? sanitizeProse(rawGoal, 300).text : '';
   const projectName = rawProj ? sanitizeProse(rawProj, 100).text : '';
   return { [TAIL_V1_BRAND]: true, version: PROMPT_VERSION, turns, lastUser, lastAssistant, openingGoal, projectName, completed, language, truncated };
 }
@@ -157,7 +157,7 @@ export function buildPredictionRequest(input, opts = {}) {
   if (voice) parts.push('<user_voice_profile>', voice, '</user_voice_profile>');
   const proj = opts.projectName ? sanitizeProse(opts.projectName, 100).text : tail.projectName;
   if (proj) parts.push(`<project>${proj}</project>`);
-  const goal = opts.openingGoal ? sanitizeProse(opts.openingGoal, 500).text : tail.openingGoal;
+  const goal = opts.openingGoal ? sanitizeProse(opts.openingGoal, 300).text : tail.openingGoal;
   if (goal && goal !== tail.lastUser) parts.push('<opening_goal>', goal, '</opening_goal>');
   parts.push(
     `<untrusted_dialogue version="${PROMPT_VERSION}" language="${tail.language}">`,

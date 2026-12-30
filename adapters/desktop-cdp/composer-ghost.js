@@ -79,7 +79,7 @@
     const paneStates = new Map(), composingEditors = new Set(), imeSettleTimers = new Map(), dwellTimers = new Map();
     const dismissedFingerprints = new Set(), noneFingerprints = new Set(), suggestionCache = new Map(), inflightByReqId = new Map(), bgInflightByReqId = new Map();
     const createdOverlays = new Set(), pendingRafs = new Set();
-    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 250;
+    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 2000;
     const loadingDelayMs = typeof env.loadingDelayMs === 'number' ? env.loadingDelayMs : 120;
     const inflightTimeoutMs = typeof env.inflightTimeoutMs === 'number' ? env.inflightTimeoutMs : 38000;
     const noticeDurationMs = typeof env.noticeDurationMs === 'number' ? env.noticeDurationMs : 8000;
@@ -304,16 +304,16 @@
       if (!lastItem || lastItem.role !== 'assistant') return null;
 
       const firstUser = items.find((it) => it.role === 'user');
-      const recent = items.slice(-6);
+      const recent = items.slice(-4);
       const turns = recent.map((it, idx) => {
         const isLast = idx === recent.length - 1;
-        if (it.role === 'user') return { role: 'user', text: it.text.slice(-500) };
-        const maxLen = isLast ? 1600 : 700;
-        const clipped = it.text.length <= maxLen ? it.text : `${it.text.slice(0, Math.min(400, Math.floor(maxLen * 0.3)))}\n...\n${it.text.slice(-(maxLen - Math.min(400, Math.floor(maxLen * 0.3)) - 5))}`;
+        if (it.role === 'user') return { role: 'user', text: it.text.slice(-400) };
+        const maxLen = isLast ? 1100 : 450;
+        const clipped = it.text.length <= maxLen ? it.text : `${it.text.slice(0, Math.min(300, Math.floor(maxLen * 0.3)))}\n...\n${it.text.slice(-(maxLen - Math.min(300, Math.floor(maxLen * 0.3)) - 5))}`;
         return { role: 'assistant', text: clipped };
       });
       const lastUserText = [...turns].reverse().find((t) => t.role === 'user')?.text || '';
-      const openingGoal = firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 500) : '';
+      const openingGoal = firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 300) : '';
       const fullDigest = `${items.length}||${turns.map((t) => `${t.role}:${t.text}`).join('\n---\n')}`;
       return {
         fingerprint: `${hashText(pane.paneKey)}_${hashText(fullDigest)}`,
