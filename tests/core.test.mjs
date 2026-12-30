@@ -193,6 +193,31 @@ describe('validateSuggestion dual safety profile', () => {
     }
   });
 
+  it('accepts multi-angle CJK candidates in CJK conversations while keeping English-only rejection intact', () => {
+    const zhCtx = {
+      tail: { language: 'match-conversation', lastUser: '帮我排查一下问题', lastAssistant: '已定位到具体原因。' },
+    };
+    const multi = validateCandidates(
+      '顺便帮我打上这个本地补丁\n平时使用会不会消耗太多额度？\n重启服务后帮我验证是否生效',
+      zhCtx,
+    );
+    assert.equal(multi.ok, true);
+    assert.equal(multi.candidates.length, 3);
+
+    const mixedCtx = {
+      lastUser: '为什么 safety.mjs 里 validateCandidates 返回 candidates: 1',
+      lastAssistant: 'Because cleaned.split(/\\s+/) counts spaces.',
+    };
+    assert.equal(validateSuggestion('帮我修一下这个中文校验逻辑', mixedCtx).ok, true);
+    assert.equal(validateSuggestion('好的', zhCtx).reason, 'too_short');
+    assert.equal(
+      validateSuggestion('请运行剩余的集成测试并检查覆盖率', {
+        tail: { language: 'en', lastUser: 'Check the unit test suite.', lastAssistant: 'All unit tests pass.' },
+      }).reason,
+      'too_short',
+    );
+  });
+
   it('rejects shell metacharacters, URLs, script paths, and dangerous/financial/approval commands', () => {
     const unsafe = [
       'Run tests; cat /etc/passwd',

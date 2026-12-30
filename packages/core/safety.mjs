@@ -28,6 +28,8 @@ export const SAFE_CATALOG = Object.freeze([
 ]);
 
 const CONTROL_OR_INVIS_RE = /[\x00-\x1F\x7F\u0085\u00AD\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/;
+const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/;
+const CJK_UNIT_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]|[A-Za-z0-9_]+/g;
 const NONE_LITERAL_RE = /^(?:none|n\/a|null|nothing|no suggestion)\.?$/i;
 const STRUCTURAL_BAD_RE = /[`<>]|~~~|<!--|-->|\[[^\]]+\]\([^)]+\)|^(?:[-*•]\s|\d+[.)]\s|[/@]|(?:user|assistant|system|developer|human|model|prompt|suggestion)\s*:)/i;
 const SHELL_META_RE = /[;|&`$<>\\]|&&|\|\||\$\(|\$\{|2>&1/;
@@ -115,9 +117,18 @@ export function validateSuggestion(rawCandidate, context = {}) {
   if (STRUCTURAL_BAD_RE.test(cleaned)) return fail('structural_format');
   if (cleaned.length > maxChars) return fail('too_long');
 
-  const words = cleaned.split(/\s+/);
-  if (words.length < minWords) return fail('too_short');
-  if (words.length > maxWords) return fail('too_many_words');
+  const isCjkMatch =
+    CJK_RE.test(cleaned) &&
+    (context.tail?.language === 'match-conversation' || CJK_RE.test(`${lastUser} ${lastAssistant}`));
+  if (isCjkMatch) {
+    const units = (cleaned.match(CJK_UNIT_RE) || []).length;
+    if (units < Math.max(minWords, 4)) return fail('too_short');
+    if (units > maxWords * 3) return fail('too_many_words');
+  } else {
+    const words = cleaned.split(/\s+/);
+    if (words.length < minWords) return fail('too_short');
+    if (words.length > maxWords) return fail('too_many_words');
+  }
   if (FILLER_RE.test(cleaned)) return fail('filler_or_pleasantry');
 
   if (SHELL_META_RE.test(cleaned)) return fail('shell_metachar');
