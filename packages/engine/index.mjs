@@ -443,6 +443,7 @@ export class HeliumPredictorEngine {
           return {
             ok: false,
             suggestion: null,
+            candidates: [],
             value: 'NONE',
             status: 'none',
             reason: raw.killedReason || 'tool_killed',
@@ -487,6 +488,7 @@ export class HeliumPredictorEngine {
         return {
           ok: false,
           suggestion: null,
+          candidates: [],
           value: 'NONE',
           status: isAbort ? 'canceled' : 'error',
           reason: isAbort ? 'canceled' : (err?.message || 'provider_error'),
