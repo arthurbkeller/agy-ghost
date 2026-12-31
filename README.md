@@ -14,6 +14,8 @@ Independent, zero-runtime-dependency **Gemini Helium (`gemini-helium-low`)** inl
 - **Experimental Zero-CDP MCP App Side Pane:** Independent plugin built on Antigravity's MCP Apps (`aux_pane`) interface with per-view prediction source binding, `PreInvocation`/`Stop` hooks, and an **Edit & Send** Quick Composer (`Send to Owning Chat` always targets the chat that owns the side pane). Not yet field-tested inside live Antigravity Desktop.
 - **Zero External npm Dependencies:** Pure Node.js `>=22.13` built-ins (`WebSocket`, `fetch`, `crypto`, `node:test`), `<400 LOC` pure core (`packages/core/`), Apache-2.0 licensed.
 
+The composer combines fragments of the latest assistant reply and keeps up to 6,000 characters. After four user turns it drops the opening goal. Predictions favor the next step in the current plan. Existing idle chats wait 80 ms before requesting a prediction.
+
 ## Live Runtime Demo
 
 ![agy-ghost inline composer demo: pulsing progress, 3-way angle cycling, editable draft](docs/assets/agy-ghost-demo.gif)
@@ -33,7 +35,9 @@ Independent, zero-runtime-dependency **Gemini Helium (`gemini-helium-low`)** inl
 
 ## Architecture
 
-Each runtime surface owns an isolated `HeliumPredictorEngine` instance (default **3 total worker slots per engine**, shared with 1 optional pre-booted 0-turn standby worker; speculative prewarm yields whenever all slots are busy). When both the macOS LaunchAgent CDP daemon and the plugin sidecar share a state directory, the headless sidecar defers cleanly instead of terminating the active CDP daemon, and `Stop` hooks skip duplicate inference when CDP is off.
+By default, each prediction engine has **six worker slots**. One slot can hold a standby worker. Workers rotate after eight turns and receive the full instructions on their first turn. If the UI dismisses a pending agy prediction, the worker can finish and cache the result in the background.
+
+When both the macOS LaunchAgent CDP daemon and the plugin sidecar share a state directory, the headless sidecar defers cleanly instead of terminating the active CDP daemon, and `Stop` hooks skip duplicate inference when CDP is off.
 
 ```mermaid
 flowchart LR
@@ -44,10 +48,10 @@ flowchart LR
   end
 
   subgraph Runtime["agy-ghost (Zero Runtime Deps)"]
-    Core["packages/core (<400 LOC)\nTailV2 Prose Projection +\nDual Safety Profile"]
+    Core["packages/core (<400 LOC)\nTailV3 Prose Projection +\nDual Safety Profile"]
     Daemon["Loopback Daemon (127.0.0.1)\n0600 X-Agy-Ghost-Token +\nRedacted Logs"]
     McpSrv["MCP App Server (stdio)\nPer-View Binding +\n1 In-Flight Tool Cap"]
-    Pool["packages/engine\nIsolated agy stream-json Pool\n(3 slots incl. 0-turn standby)"]
+    Pool["packages/engine\nIsolated agy stream-json Pool\n(6 slots incl. 0-turn standby)"]
   end
 
   Helium["Google Gemini Helium\n(gemini-helium-low via agy CLI\nexisting subscription)"]
@@ -140,11 +144,11 @@ Then open **Ghost Predictions** from Antigravity's Side Pane (`+`) menu. Pick a 
 
 ## Dual Safety Profile (Trust-Boundary Laundering Defense)
 
-Prompts default to English and match the conversation's language. Both profiles enforce prose-only `TailV2` projection (stripping tool stdout/stderr, thinking blocks, diffs, code fences, and hidden comments; exported as `projectTailV1` for backwards compatibility) and fail-closed validation:
+Prompts default to English and match the conversation's language. Both profiles enforce prose-only `TailV3` projection (stripping tool stdout/stderr, thinking blocks, diffs, code fences, and hidden comments; exported as `projectTailV1` for backwards compatibility) and fail-closed validation:
 
 | Profile | Flag | Behavior |
 |---|---|---|
-| **`constrained-open`** (Default) | `--safety constrained-open` | Up to 3 ranked, goal-pinned follow-ups (`<=24` words / 180 chars each, cycled with `↓` or `Option+←/→`) filtered by a fail-closed `NONE` validator rejecting shell metacharacters, URLs, script paths, destructive/financial/external-send/approval phrases, control/BiDi chars, and assistant echoes; suppresses closing confirmation turns to `NONE`. |
+| **`constrained-open`** (Default) | `--safety constrained-open` | Up to 3 ranked follow-ups based on the latest reply (`<=24` words / 180 chars each, cycled with `↓` or `Option+←/→`) filtered by a fail-closed `NONE` validator rejecting shell metacharacters, URLs, script paths, destructive/financial/external-send/approval phrases, control/BiDi chars, and echoes of ordinary assistant prose. It suppresses closing confirmation turns to `NONE`. |
 | **`strict-catalog`** (Opt-In) | `--safety strict-catalog` | Restricts output to a fixed 18-phrase developer follow-up allowlist (or `NONE`). Note: catalog entries such as `"Run the unit tests"` or `"Run the linter and typecheck"` still invoke project tooling if you choose to send them. |
 
 Read [SECURITY.md](./SECURITY.md) for the full threat model and [rfc/com-google-antigravity-composer-ghost.md](./rfc/com-google-antigravity-composer-ghost.md) for the proposed native `com.google.antigravity/composer-ghost` v1 Host API.
@@ -170,7 +174,7 @@ Historical single-machine measurements on Apple Silicon macOS with `agy v1.6.4` 
 ```bash
 npm run check   # Zero-dep check + packages/core <400 LOC gate + syntax check across all JS/MJS files
 npm test        # Full node:test suite (core, engine, adapters, mock-host Side Pane, macOS service, lifecycle, evals)
-npm run eval    # Deterministic adversarial prompt-injection & quality eval runner (81 fixtures)
+npm run eval    # Deterministic adversarial prompt-injection & quality eval runner (84 fixtures)
 agy plugin validate --strict .   # Optional: validate plugin.json, hooks.json, mcp_config.json, and sidecar manifests
 ```
 
