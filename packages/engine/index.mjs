@@ -132,9 +132,24 @@ export class HeliumPredictorEngine {
     }
 
     this._cache = new Map(); // cacheKey -> { expiresAt, result }
-    this._inFlight = new Map(); // scopeKey -> { cacheKey, uiController, backendController, profile, promise, subscribers }
-    this._drainingControllers = new Set(); // active backend AbortControllers so dispose() cleans up soft-canceled turns
-    this._stats = { cacheHits: 0, cacheMisses: 0, deduped: 0, canceled: 0 };
+    this._inFlight = new Map(); // scopeKey -> physical job
+    this._drainingJobs = new Map(); // cacheKey -> soft-canceled agy job still settling into cache
+    this._drainingControllers = new Set(); // active backend AbortControllers so dispose() cleans up all turns
+    this._pendingJobPromises = new Set(); // physical job promises awaited cleanly during dispose()
+    this._jobSeq = 0;
+    this._stats = {
+      cacheHits: 0,
+      cacheMisses: 0,
+      deduped: 0,
+      drainingReattached: 0,
+      canceled: 0,
+      backendAttempts: 0,
+      backendOk: 0,
+      backendNone: 0,
+      backendErrors: 0,
+      backendTimeouts: 0,
+      backendCanceled: 0,
+    };
     this._disposed = false;
   }
 
@@ -218,21 +233,130 @@ export class HeliumPredictorEngine {
     return this.backend.primeStandby(normalized);
   }
 
-  _cancelFlight(flight, reason, { hard = false } = {}) {
-    if (!flight) return;
-    if (this._inFlight.get(flight.scopeKey) === flight) {
-      this._inFlight.delete(flight.scopeKey);
+  _canceledPayload(profile = this.safetyProfile, reason = 'canceled') {
+    return {
+      ok: false,
+      suggestion: null,
+      candidates: [],
+      value: 'NONE',
+      status: 'canceled',
+      reason,
+      cached: false,
+      latencyMs: 0,
+      provider: this.providerName,
+      model: this.model,
+      profile,
+      usage: null,
+      toolKilled: false,
+    };
+  }
+
+  _normalizeDismissed(dismissed) {
+    if (!dismissed) return null;
+    if (Array.isArray(dismissed)) return dismissed.length > 0 ? [...dismissed] : null;
+    if (typeof dismissed === 'string') return null;
+    if (typeof dismissed[Symbol.iterator] === 'function') {
+      const list = [...dismissed];
+      return list.length > 0 ? list : null;
     }
-    if (!flight.uiController.signal.aborted) {
-      flight.uiController.abort(reason);
+    return null;
+  }
+
+  _cloneResult(baseResult) {
+    if (!baseResult || typeof baseResult !== 'object') return baseResult;
+    return {
+      ...baseResult,
+      candidates: Array.isArray(baseResult.candidates) ? [...baseResult.candidates] : [],
+      usage: baseResult.usage && typeof baseResult.usage === 'object' ? { ...baseResult.usage } : baseResult.usage ?? null,
+    };
+  }
+
+  _applyDismissed(baseResult, dismissed, { profile, tail, catalog } = {}) {
+    const cloned = this._cloneResult(baseResult);
+    if (!cloned || !cloned.ok) return cloned;
+    const dismissedList = this._normalizeDismissed(dismissed);
+    if (!dismissedList) return cloned;
+    const norm = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const dismissedNorm = new Set(dismissedList.map(norm).filter(Boolean));
+    const poolList =
+      cloned.candidates.length > 0
+        ? cloned.candidates
+        : cloned.suggestion
+          ? [cloned.suggestion]
+          : [];
+    const surviving = [];
+    for (const cand of poolList) {
+      if (dismissedNorm.has(norm(cand))) continue;
+      const recheck = validateSuggestion(cand, {
+        profile,
+        tail,
+        dismissed: dismissedList,
+        catalog,
+      });
+      if (recheck.ok) surviving.push(recheck.suggestion);
+    }
+    if (surviving.length === 0) {
+      return {
+        ...cloned,
+        ok: false,
+        suggestion: null,
+        candidates: [],
+        value: 'NONE',
+        status: 'none',
+        reason: 'dismissed',
+      };
+    }
+    return {
+      ...cloned,
+      ok: true,
+      suggestion: surviving[0],
+      candidates: surviving,
+      value: surviving[0],
+      status: 'ok',
+    };
+  }
+
+  _trackDrainingJob(job) {
+    if (!job || job.settled || job.hardCanceled) return;
+    if (this._drainingJobs.has(job.cacheKey)) this._drainingJobs.delete(job.cacheKey);
+    this._drainingJobs.set(job.cacheKey, job);
+    while (this._drainingJobs.size > 32) {
+      const oldestKey = this._drainingJobs.keys().next().value;
+      const oldest = this._drainingJobs.get(oldestKey);
+      this._drainingJobs.delete(oldestKey);
+      if (oldest && !oldest.settled && oldest.subscribers.size === 0) {
+        oldest.hardCanceled = true;
+        if (!oldest.backendController.signal.aborted) {
+          oldest.backendController.abort(new Error('Draining queue limit exceeded'));
+        }
+      }
+    }
+  }
+
+  _releaseJobSubscribers(job, reason, { hard = false, countStat = true } = {}) {
+    if (!job) return;
+    if (this._inFlight.get(job.scopeKey) === job) {
+      this._inFlight.delete(job.scopeKey);
+    }
+    const activeSubs = [...job.subscribers];
+    for (const sub of activeSubs) {
+      sub.cancel(reason);
     }
     // Keep persistent agy workers warm on routine UI cancel so the in-flight turn
-    // settles cleanly into cache instead of SIGKILLing a 22k-token warm session.
+    // can be reattached on immediate retry or settle cleanly into cache.
     const shouldAbortBackend = hard || this.providerName !== 'agy';
-    if (shouldAbortBackend && !flight.backendController.signal.aborted) {
-      flight.backendController.abort(reason);
+    if (shouldAbortBackend) {
+      job.hardCanceled = true;
+      if (this._drainingJobs.get(job.cacheKey) === job) {
+        this._drainingJobs.delete(job.cacheKey);
+      }
+      if (!job.backendController.signal.aborted) {
+        job.backendController.abort(reason);
+      }
+    } else if (!job.settled) {
+      this._trackDrainingJob(job);
     }
-    this._stats.canceled++;
+    if (countStat) this._stats.canceled++;
   }
 
   cancel(conversationIdOrScope, options = {}) {
@@ -240,43 +364,47 @@ export class HeliumPredictorEngine {
     const hard = Boolean(options?.hard);
     let canceled = 0;
     if (typeof conversationIdOrScope === 'string') {
-      for (const [, flight] of [...this._inFlight.entries()]) {
-        if (flight.conversationId === conversationIdOrScope) {
-          this._cancelFlight(flight, new Error('Canceled'), { hard });
+      for (const [, job] of [...this._inFlight.entries()]) {
+        if (job.conversationId === conversationIdOrScope) {
+          this._releaseJobSubscribers(job, new Error('Canceled'), { hard });
           canceled++;
+        }
+      }
+      if (hard) {
+        for (const [, job] of [...this._drainingJobs.entries()]) {
+          if (job.conversationId === conversationIdOrScope) {
+            this._releaseJobSubscribers(job, new Error('Canceled'), { hard: true, countStat: false });
+          }
         }
       }
       return canceled;
     }
     const scopeKey = createScopeKey(this._scopeFrom(conversationIdOrScope));
-    const flight = this._inFlight.get(scopeKey);
-    if (flight) {
-      this._cancelFlight(flight, new Error('Canceled'), { hard });
+    const job = this._inFlight.get(scopeKey);
+    if (job) {
+      this._releaseJobSubscribers(job, new Error('Canceled'), { hard });
       canceled++;
+    }
+    if (hard) {
+      for (const [, draining] of [...this._drainingJobs.entries()]) {
+        if (draining.scopeKey === scopeKey) {
+          this._releaseJobSubscribers(draining, new Error('Canceled'), { hard: true, countStat: false });
+        }
+      }
     }
     return canceled;
   }
 
   async predict(params = {}) {
+    const profile = params.profile ?? this.safetyProfile;
     if (this._disposed) {
-      return {
-        ok: false,
-        suggestion: null,
-        value: 'NONE',
-        status: 'canceled',
-        reason: 'disposed',
-        cached: false,
-        latencyMs: 0,
-        provider: this.providerName,
-        model: this.model,
-        profile: params.profile ?? this.safetyProfile,
-        usage: null,
-        toolKilled: false,
-      };
+      return this._canceledPayload(profile, 'disposed');
+    }
+    if (params.signal?.aborted) {
+      return this._canceledPayload(profile, 'canceled');
     }
 
     const startedAt = performance.now();
-    const profile = params.profile ?? this.safetyProfile;
     const scope = this._scopeFrom({ ...params, profile });
     const scopeKey = createScopeKey(scope);
 
@@ -291,6 +419,8 @@ export class HeliumPredictorEngine {
           });
     } else if (params.transcriptPath) {
       const read = await readTranscriptTail(params.transcriptPath);
+      if (this._disposed) return this._canceledPayload(profile, 'disposed');
+      if (params.signal?.aborted) return this._canceledPayload(profile, 'canceled');
       tail = read.tail;
       inProgress = read.inProgress;
     } else {
@@ -361,11 +491,12 @@ export class HeliumPredictorEngine {
       };
     }
 
+    // Derive canonical digest from effective rendered prompt + tail turns so
+    // pre-projected TailV1 metadata overrides (openingGoal, projectName) never collide.
     const tailDigest = hashObject({
       turns: request.tail.turns,
-      openingGoal: request.tail.openingGoal,
-      projectName: request.tail.projectName,
-      voiceHash: voiceProfile ? hashObject(voiceProfile).slice(0, 12) : '',
+      userPrompt: request.userPrompt,
+      systemPrompt: request.systemPrompt,
     });
     const cacheKey = hashObject({
       scopeKey,
@@ -378,85 +509,62 @@ export class HeliumPredictorEngine {
       promptVersion: PROMPT_VERSION,
     });
 
+    const dismissCtx = { profile, tail: request.tail, catalog: params.catalog };
+    const normalizedDismissed = this._normalizeDismissed(params.dismissed);
     const cached = this._cacheGet(cacheKey);
     if (cached && !params.bypassCache) {
       this._stats.cacheHits++;
-      // Re-check every cached candidate against caller's dismissed list
-      if (cached.ok && params.dismissed) {
-        const poolList = Array.isArray(cached.candidates) && cached.candidates.length > 0
-          ? cached.candidates
-          : cached.suggestion
-            ? [cached.suggestion]
-            : [];
-        const surviving = [];
-        for (const cand of poolList) {
-          const recheck = validateSuggestion(cand, {
-            profile,
-            tail: request.tail,
-            dismissed: params.dismissed,
-            catalog: params.catalog,
-          });
-          if (recheck.ok) surviving.push(recheck.suggestion);
-        }
-        if (surviving.length === 0) {
-          return {
-            ...cached,
-            ok: false,
-            suggestion: null,
-            candidates: [],
-            value: 'NONE',
-            status: 'none',
-            reason: 'dismissed',
-            cached: true,
-            latencyMs: 0,
-          };
-        }
-        return {
-          ...cached,
-          ok: true,
-          suggestion: surviving[0],
-          candidates: surviving,
-          value: surviving[0],
-          status: 'ok',
-          cached: true,
-          latencyMs: 0,
-        };
-      }
-      return { ...cached, cached: true, latencyMs: 0 };
+      const filtered = this._applyDismissed(cached, normalizedDismissed, dismissCtx);
+      return { ...filtered, cached: true, latencyMs: 0 };
     }
     this._stats.cacheMisses++;
 
-    // Coalesce identical in-flight turn or soft-cancel superseded turn on same conversation
+    // 1. Coalesce onto active in-flight job if exact match
     const existing = this._inFlight.get(scopeKey);
     if (existing) {
-      if (existing.cacheKey === cacheKey) {
+      if (existing.cacheKey === cacheKey && !existing.hardCanceled && !existing.settled) {
         this._stats.deduped++;
-        return this._attachSubscriber(existing, params.signal);
+        return this._attachSubscriber(existing, params.signal, normalizedDismissed, dismissCtx);
       }
-      this._cancelFlight(existing, new Error('Superseded by newer turn'));
+      this._releaseJobSubscribers(existing, new Error('Superseded by newer turn'));
     }
 
-    const uiController = new AbortController();
+    // 2. Reattach onto a still-valid soft-canceled draining agy job with exact same cacheKey
+    const draining = this._drainingJobs.get(cacheKey);
+    if (draining && !draining.settled && !draining.hardCanceled && draining.scopeKey === scopeKey) {
+      this._drainingJobs.delete(cacheKey);
+      this._inFlight.set(scopeKey, draining);
+      this._stats.deduped++;
+      this._stats.drainingReattached++;
+      return this._attachSubscriber(draining, params.signal, normalizedDismissed, dismissCtx);
+    }
+
     const backendController = new AbortController();
-    const flight = {
+    const job = {
+      id: ++this._jobSeq,
       scopeKey,
       conversationId: scope.conversationId,
       cacheKey,
       profile,
-      uiController,
       backendController,
-      subscribers: 0,
+      subscribers: new Set(),
+      settled: false,
+      hardCanceled: false,
       promise: null,
     };
 
+    // Register BEFORE invoking backend.predict() so synchronous backend throws clean up _inFlight cleanly
+    this._inFlight.set(scopeKey, job);
     this._drainingControllers.add(backendController);
-    flight.promise = (async () => {
+    this._stats.backendAttempts++;
+    job.promise = (async () => {
       try {
         const raw = this.providerName === 'gemini-api'
           ? await this.backend.predict(request, { signal: backendController.signal })
           : await this.backend.predict(scope, request, { signal: backendController.signal });
 
         if (raw?.toolKilled) {
+          this._stats.backendNone++;
           return {
             ok: false,
             suggestion: null,
@@ -474,10 +582,11 @@ export class HeliumPredictorEngine {
           };
         }
 
+        // Validate WITHOUT caller-specific dismissed list so cached candidates remain
+        // clean and reusable across subscribers with independent dismissed lists.
         const validated = validateCandidates(raw?.rawText ?? '', {
           profile,
           tail: request.tail,
-          dismissed: params.dismissed,
           catalog: params.catalog,
           maxCandidates: profile === SAFETY_PROFILES.STRICT_CATALOG ? 1 : 3,
         });
@@ -498,19 +607,29 @@ export class HeliumPredictorEngine {
           toolKilled: false,
         };
 
-        if (!this._disposed) {
-          this._cacheSet(cacheKey, finalResult);
+        if (validated.ok) this._stats.backendOk++;
+        else this._stats.backendNone++;
+
+        if (!this._disposed && !job.hardCanceled) {
+          this._cacheSet(cacheKey, this._cloneResult(finalResult));
         }
         return finalResult;
       } catch (err) {
-        const isAbort = backendController.signal.aborted || uiController.signal.aborted || err?.name === 'AbortError';
+        const isAbort = backendController.signal.aborted || err?.name === 'AbortError';
+        const msg = err?.message || 'provider_error';
+        if (isAbort) {
+          this._stats.backendCanceled++;
+        } else {
+          this._stats.backendErrors++;
+          if (/\btimed?\s*out|timeout\b/i.test(msg)) this._stats.backendTimeouts++;
+        }
         return {
           ok: false,
           suggestion: null,
           candidates: [],
           value: 'NONE',
           status: isAbort ? 'canceled' : 'error',
-          reason: isAbort ? 'canceled' : (err?.message || 'provider_error'),
+          reason: isAbort ? 'canceled' : msg,
           cached: false,
           latencyMs: Math.round(performance.now() - startedAt),
           provider: this.providerName,
@@ -520,63 +639,62 @@ export class HeliumPredictorEngine {
           toolKilled: false,
         };
       } finally {
+        job.settled = true;
         this._drainingControllers.delete(backendController);
-        if (this._inFlight.get(scopeKey) === flight) {
+        if (this._inFlight.get(scopeKey) === job) {
           this._inFlight.delete(scopeKey);
+        }
+        if (this._drainingJobs.get(cacheKey) === job) {
+          this._drainingJobs.delete(cacheKey);
         }
       }
     })();
+    this._pendingJobPromises.add(job.promise);
+    job.promise.finally(() => {
+      this._pendingJobPromises.delete(job.promise);
+    });
 
-    this._inFlight.set(scopeKey, flight);
-    return this._attachSubscriber(flight, params.signal);
+    return this._attachSubscriber(job, params.signal, normalizedDismissed, dismissCtx);
   }
 
-  _attachSubscriber(flight, callerSignal) {
-    flight.subscribers++;
+  _attachSubscriber(job, callerSignal, dismissed, dismissCtx) {
     return new Promise((resolve) => {
       let settled = false;
-      const done = (res) => {
+      const sub = {
+        cancel: (reason) => {
+          finish(this._canceledPayload(job.profile ?? this.safetyProfile, reason === 'disposed' ? 'disposed' : 'canceled'));
+        },
+      };
+      const finish = (res) => {
         if (settled) return;
         settled = true;
-        flight.uiController.signal.removeEventListener('abort', onUiAbort);
         if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
-        flight.subscribers = Math.max(0, flight.subscribers - 1);
+        job.subscribers.delete(sub);
         resolve(res);
       };
-      const canceledPayload = () => ({
-        ok: false,
-        suggestion: null,
-        candidates: [],
-        value: 'NONE',
-        status: 'canceled',
-        reason: 'canceled',
-        cached: false,
-        latencyMs: 0,
-        provider: this.providerName,
-        model: this.model,
-        profile: flight.profile ?? this.safetyProfile,
-        usage: null,
-        toolKilled: false,
-      });
-      const onUiAbort = () => done(canceledPayload());
       const onCallerAbort = () => {
-        done(canceledPayload());
-        if (flight.subscribers === 0 && !flight.uiController.signal.aborted) {
-          this._cancelFlight(flight, callerSignal.reason ?? new Error('All subscribers aborted'));
+        finish(this._canceledPayload(job.profile ?? this.safetyProfile, 'canceled'));
+        // Only transition the physical job when the LAST active subscriber leaves
+        if (job.subscribers.size === 0 && !job.settled) {
+          this._releaseJobSubscribers(job, callerSignal?.reason ?? new Error('All subscribers aborted'), {
+            hard: false,
+          });
         }
       };
 
-      if (flight.uiController.signal.aborted) {
-        onUiAbort();
-        return;
-      }
       if (callerSignal?.aborted) {
-        onCallerAbort();
+        finish(this._canceledPayload(job.profile ?? this.safetyProfile, 'canceled'));
         return;
       }
-      flight.uiController.signal.addEventListener('abort', onUiAbort, { once: true });
+      job.subscribers.add(sub);
       if (callerSignal) callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      flight.promise.then((res) => done(res));
+      job.promise.then((res) => {
+        try {
+          finish(this._applyDismissed(res, dismissed, dismissCtx));
+        } catch {
+          finish(this._cloneResult(res));
+        }
+      });
     });
   }
 
@@ -587,6 +705,7 @@ export class HeliumPredictorEngine {
       safetyProfile: this.safetyProfile,
       cacheSize: this._cache.size,
       inFlight: this._inFlight.size,
+      draining: this._drainingJobs.size,
       ...this._stats,
       pool: typeof this.backend.getActiveWorkers === 'function'
         ? { activeWorkers: this.backend.getActiveWorkers().length, ...this.backend.stats }
@@ -610,11 +729,16 @@ export class HeliumPredictorEngine {
 
   async dispose() {
     this._disposed = true;
-    for (const [, flight] of this._inFlight.entries()) {
-      flight.uiController.abort(new Error('Engine disposed'));
-      flight.backendController.abort(new Error('Engine disposed'));
-    }
+    const jobs = new Set([...this._inFlight.values(), ...this._drainingJobs.values()]);
     this._inFlight.clear();
+    this._drainingJobs.clear();
+    for (const job of jobs) {
+      job.hardCanceled = true;
+      for (const sub of [...job.subscribers]) sub.cancel('disposed');
+      if (!job.backendController.signal.aborted) {
+        job.backendController.abort(new Error('Engine disposed'));
+      }
+    }
     for (const ctrl of this._drainingControllers) {
       ctrl.abort(new Error('Engine disposed'));
     }
@@ -622,6 +746,9 @@ export class HeliumPredictorEngine {
     this._cache.clear();
     if (typeof this.backend.dispose === 'function') {
       await this.backend.dispose();
+    }
+    if (this._pendingJobPromises.size > 0) {
+      await Promise.allSettled([...this._pendingJobPromises]);
     }
   }
 }

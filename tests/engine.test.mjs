@@ -14,6 +14,7 @@ import {
   HeliumWorkerPool,
   SAFETY_PROFILES,
   parseTranscriptLines,
+  projectTailV1,
   readTranscriptTail,
   resolveDesktopTranscriptPath,
 } from '../packages/engine/index.mjs';
@@ -882,5 +883,397 @@ describe('HeliumPredictorEngine facade', () => {
     } finally {
       await engine.dispose();
     }
+  });
+
+  it('prevents cross-conversation worker adoption under concurrent distinct-scope allocation (R1)', async () => {
+    const { EventEmitter } = await import('node:events');
+    const stateDir = join(testRoot, 'state-r1-concurrent');
+    const pool = new HeliumWorkerPool({
+      agyBin: 'mock',
+      stateDir,
+      maxWorkers: 6,
+      idleTimeoutMs: 0,
+      spawnImpl() {
+        const c = new EventEmitter();
+        c.exitCode = null;
+        c.kill = () => {
+          if (c.exitCode === null) {
+            c.exitCode = 0;
+            c.emit('exit', 0, null);
+          }
+        };
+        c.stdin = {
+          write() {
+            setImmediate(() => {
+              const w = [...pool.workers.values()].find((x) => x.child === c);
+              if (!w) return;
+              w.initSeen = true;
+              pool._handleStdoutLine(w, JSON.stringify({ event: 'result', response: 'Run the unit tests' }));
+            });
+          },
+          end() {
+            c.kill();
+          },
+        };
+        return c;
+      },
+      execFileImpl: async () => ({ stdout: '', stderr: '' }),
+    });
+    try {
+      await pool.primeStandby();
+      assert.equal(pool.stats.spawns, 1);
+
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, i) =>
+          pool.predict({ conversationId: `r1-conv-${i}` }, { fullPrompt: `prompt-${i}` }),
+        ),
+      );
+      assert.equal(results.length, 6);
+      assert.equal(pool.stats.spawns, 6, '6 distinct concurrent scopes must run on 6 isolated workers (1 standby adopted + 5 spawned)');
+      const active = pool.getActiveWorkers();
+      assert.equal(active.length, 6);
+      assert.deepEqual(
+        active.map((w) => w.turns),
+        [1, 1, 1, 1, 1, 1],
+        'No worker may execute more than 1 turn across 6 distinct scopes',
+      );
+    } finally {
+      await pool.dispose();
+    }
+  });
+
+  it('cleanly rotates worker on turn-8 boundary with a queued successor and yields when all slots are busy (R2, T4, T7)', async () => {
+    const { EventEmitter } = await import('node:events');
+    const stateDir = join(testRoot, 'state-r2-rotation');
+    let writes = 0;
+    const pool = new HeliumWorkerPool({
+      agyBin: 'mock',
+      stateDir,
+      maxWorkers: 6,
+      maxTurnsPerWorker: 8,
+      idleTimeoutMs: 0,
+      spawnImpl() {
+        const c = new EventEmitter();
+        c.exitCode = null;
+        c.kill = () => {
+          if (c.exitCode === null) {
+            c.exitCode = 0;
+            c.emit('exit', 0, null);
+          }
+        };
+        c.stdin = {
+          write() {
+            writes++;
+            setImmediate(() => {
+              const w = [...pool.workers.values()].find((x) => x.child === c);
+              if (!w) return;
+              w.initSeen = true;
+              pool._handleStdoutLine(w, JSON.stringify({ event: 'result', response: 'Run the unit tests' }));
+            });
+          },
+          end() {
+            c.kill();
+          },
+        };
+        return c;
+      },
+      execFileImpl: async () => ({ stdout: '', stderr: '' }),
+    });
+    const engine = new HeliumPredictorEngine({ backend: pool, voiceProfile: '' });
+    try {
+      const runTurn = (rev) =>
+        engine.predict({
+          conversationId: 'r2-chat-1234',
+          turnRevision: rev,
+          turns: [{ role: 'assistant', text: 'Parser ready.' }],
+        });
+      for (let i = 1; i <= 7; i++) {
+        const r = await runTurn(i);
+        assert.equal(r.status, 'ok');
+      }
+      const p8 = runTurn(8);
+      await Promise.resolve();
+      const p9 = runTurn(9);
+      const [r8, r9] = await Promise.all([p8, p9]);
+      assert.equal(r8.status, 'canceled');
+      assert.equal(r9.status, 'ok', 'Turn 9 queued behind draining turn 8 must acquire a fresh worker cleanly');
+      assert.equal(writes, 9);
+      assert.equal(pool.stats.spawns, 2);
+
+      // T7: Unowned cleanup session must not leak inside _cleanups map
+      const unowned = await pool._cleanupCliSession('never-owned-cli-id');
+      assert.equal(unowned, false);
+      assert.equal(pool._cleanups.has('never-owned-cli-id'), false);
+    } finally {
+      await engine.dispose();
+    }
+
+    // T4: Exhausted capacity waits instead of busy-evicting (SIGKILLing) a healthy executing turn
+    const capStateDir = join(testRoot, 'state-t4-capacity');
+    const capPool = new HeliumWorkerPool({
+      agyBin: mockAgyPath,
+      stateDir: capStateDir,
+      maxWorkers: 1,
+      execFileImpl: async () => ({ stdout: '', stderr: '' }),
+    });
+    try {
+      const pA = capPool.predict({ conversationId: 'cap-a' }, { fullPrompt: 'SLOW_TURN_DELAY' });
+      await new Promise((r) => setTimeout(r, 30));
+      const pB = capPool.predict({ conversationId: 'cap-b' }, { fullPrompt: 'FAST_B' });
+      const abortC = new AbortController();
+      const pC = capPool.predict({ conversationId: 'cap-c' }, { fullPrompt: 'FAST_C' }, { signal: abortC.signal });
+      abortC.abort(new Error('Waiter canceled'));
+      await assert.rejects(() => pC, /Waiter canceled/);
+
+      const [resA, resB] = await Promise.all([pA, pB]);
+      assert.equal(resA.toolKilled, false);
+      assert.ok(resA.rawText, 'Executing worker A must not be SIGKILLed when capacity is exhausted');
+      assert.ok(resB.rawText, 'Queued worker B must succeed after worker A completes');
+      assert.ok(capPool.stats.busyWaits >= 1);
+    } finally {
+      await capPool.dispose();
+    }
+  });
+
+  it('isolates subscriber signals, reattaches draining agy jobs, prevents dismissed cache poisoning, and respects metadata overrides and pre-aborted signals (C3-C6)', async () => {
+    let calls = 0;
+    let deferred = Promise.withResolvers();
+    const engine = new HeliumPredictorEngine({
+      provider: 'agy',
+      voiceProfile: '',
+      backend: {
+        async predict() {
+          calls++;
+          return deferred.promise;
+        },
+        async dispose() {},
+      },
+    });
+    try {
+      const turns = [{ role: 'assistant', text: 'The parser is ready.' }];
+
+      // C6: Pre-aborted signal never dispatches backend work
+      const preAborted = await engine.predict({
+        conversationId: 'c3-chat',
+        turns,
+        signal: AbortSignal.abort(),
+      });
+      assert.equal(preAborted.status, 'canceled');
+      assert.equal(calls, 0);
+
+      // C3 + C4: Two subscribers on same job with independent signals & dismissed lists
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const p1 = engine.predict({ conversationId: 'c3-chat', turns, signal: ac1.signal });
+      const p2 = engine.predict({
+        conversationId: 'c3-chat',
+        turns,
+        signal: ac2.signal,
+        dismissed: ['Run the unit tests'],
+      });
+      assert.equal(calls, 1);
+
+      // Aborting subscriber 1 cancels ONLY subscriber 1; subscriber 2 stays alive
+      ac1.abort();
+      const r1 = await p1;
+      assert.equal(r1.status, 'canceled');
+
+      // Aborting last subscriber moves agy job into draining without aborting backend;
+      // immediate retry reattaches to draining job instead of starting a 2nd call!
+      ac2.abort();
+      const r2 = await p2;
+      assert.equal(r2.status, 'canceled');
+
+      const pReattach = engine.predict({
+        conversationId: 'c3-chat',
+        turns,
+        dismissed: ['Run the unit tests'],
+      });
+      const pUndismissed = engine.predict({ conversationId: 'c3-chat', turns });
+      assert.equal(calls, 1, 'Immediate retry after soft cancel must reattach to draining agy job');
+      assert.equal(engine.getStats().drainingReattached, 1);
+
+      deferred.resolve({ rawText: 'Run the unit tests', latencyMs: 12 });
+      const [rDismissed, rClean] = await Promise.all([pReattach, pUndismissed]);
+      assert.equal(rDismissed.status, 'none');
+      assert.equal(rDismissed.reason, 'dismissed');
+      assert.equal(rClean.status, 'ok');
+      assert.equal(rClean.suggestion, 'Run the unit tests');
+
+      // Cache must contain pre-dismissal candidate, NOT caller-specific dismissed suppression
+      const rCachedClean = await engine.predict({ conversationId: 'c3-chat', turns });
+      assert.equal(rCachedClean.cached, true);
+      assert.equal(rCachedClean.status, 'ok');
+      assert.equal(rCachedClean.suggestion, 'Run the unit tests');
+
+      // C5: Pre-projected TailV1 with distinct openingGoal overrides must not collide in cache
+      deferred = Promise.withResolvers();
+      const projected = projectTailV1({ lastAssistant: 'Refactored the module.' });
+      const goalAPromise = engine.predict({
+        conversationId: 'c5-chat',
+        turns: projected,
+        openingGoal: 'Build parser',
+      });
+      deferred.resolve({ rawText: 'Show the git diff', latencyMs: 5 });
+      const goalA = await goalAPromise;
+      assert.equal(goalA.cached, false);
+
+      deferred = Promise.withResolvers();
+      const goalBPromise = engine.predict({
+        conversationId: 'c5-chat',
+        turns: projected,
+        openingGoal: 'Build formatter',
+      });
+      deferred.resolve({ rawText: 'Check git status', latencyMs: 5 });
+      const goalB = await goalBPromise;
+      assert.equal(goalB.cached, false);
+      assert.equal(goalB.suggestion, 'Check git status');
+
+      // Reattached draining job that fails with backend error must report error (not stale UI cancel)
+      deferred = Promise.withResolvers();
+      const errTurns = [{ role: 'assistant', text: 'Inspecting timeout path.' }];
+      const acErr = new AbortController();
+      const pErrFirst = engine.predict({ conversationId: 'c3-err', turns: errTurns, signal: acErr.signal });
+      acErr.abort();
+      assert.equal((await pErrFirst).status, 'canceled');
+      const pErrRetry = engine.predict({ conversationId: 'c3-err', turns: errTurns });
+      deferred.reject(new Error('backend boom'));
+      const rErr = await pErrRetry;
+      assert.equal(rErr.status, 'error');
+      assert.equal(rErr.reason, 'backend boom');
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it('rebinds primed standby on placeholder predict, re-sends full prompt on CLI session change, prevents lost capacity wakeups, and isolates result mutations/malformed dismissed/dispose (R1-01, T4-01, T4-02, C3-01, C3-02, C4-01, C4-02)', async () => {
+    const { EventEmitter } = await import('node:events');
+    const stateDir = join(testRoot, 'state-astra-fixes');
+    const writes = [];
+    const pool = new HeliumWorkerPool({
+      agyBin: 'mock',
+      stateDir,
+      maxWorkers: 1,
+      idleTimeoutMs: 0,
+      spawnImpl() {
+        const c = new EventEmitter();
+        c.exitCode = null;
+        c.kill = () => {
+          if (c.exitCode === null) {
+            c.exitCode = 0;
+            c.emit('exit', 0, null);
+          }
+        };
+        c.stdin = {
+          end: () => c.kill(),
+          write(line) {
+            writes.push(JSON.parse(line).message.content);
+          },
+        };
+        return c;
+      },
+      execFileImpl: async () => ({ stdout: '', stderr: '' }),
+    });
+    const finishActive = (cliCid) => {
+      const w = [...pool.workers.values()][0];
+      w.initSeen = true;
+      pool._handleStdoutLine(w, JSON.stringify({ event: 'result', conversation_id: cliCid, response: 'Run the unit tests' }));
+    };
+    const tick = () => new Promise((r) => setImmediate(r));
+    try {
+      // R1-01: Primed __standby__ adopted cleanly for placeholder conversationId ('main|idx:0')
+      await pool.primeStandby();
+      const pPlaceholder = pool.predict({ conversationId: 'main|idx:0' }, { fullPrompt: 'F', userPrompt: 'U' });
+      await tick();
+      finishActive('cli-placeholder-1');
+      const rPlaceholder = await pPlaceholder;
+      assert.equal(rPlaceholder.rawText, 'Run the unit tests');
+      assert.equal(writes.length, 1);
+
+      // T4-02: Session ID rotation reported on Turn 2 result forces fullPrompt on Turn 3
+      writes.length = 0;
+      for (const id of ['one', 'two', 'two']) {
+        const pTurn = pool.predict({ conversationId: 'rot-session' }, { fullPrompt: 'F', userPrompt: 'U' });
+        await tick();
+        finishActive(id);
+        await pTurn;
+      }
+      assert.equal(writes.join(''), 'FUF', 'New CLI session ID must receive fullPrompt on subsequent turn');
+
+      // T4-01: Completion between capacity check and waiter registration must not lose wakeup
+      const pA = pool.predict({ conversationId: 'race-A' }, { fullPrompt: 'F', userPrompt: 'U' });
+      await tick();
+      const pB = pool.predict({ conversationId: 'race-B' }, { fullPrompt: 'F', userPrompt: 'U' });
+      for (let j = 0; j < 4; j++) await Promise.resolve();
+      finishActive('race-cli-1');
+      await pA;
+      await tick();
+      finishActive('race-cli-2');
+      const rB = await pB;
+      assert.equal(rB.rawText, 'Run the unit tests');
+    } finally {
+      await pool.dispose();
+    }
+
+    // C3-01, C3-02, C4-01: Cloned cached candidates, strict-catalog dismissal, non-iterable dismissed safety, dispose awaiting settlement
+    const jobs = [];
+    const e = new HeliumPredictorEngine({
+      voiceProfile: '',
+      backend: {
+        predict(_scope, _req, { signal }) {
+          const d = Promise.withResolvers();
+          jobs.push(d);
+          signal.addEventListener('abort', () => setImmediate(() => d.reject(signal.reason)));
+          return d.promise;
+        },
+        async dispose() {},
+      },
+    });
+    const base = { conversationId: 'mut-chat', turns: [{ role: 'assistant', text: 'Parser ready.' }] };
+    const okRaw = { rawText: 'Run the unit tests\nShow the git diff', latencyMs: 5 };
+    const pa = e.predict(base);
+    const pb = e.predict(base);
+    jobs[0].resolve(okRaw);
+    const [ra, rb] = await Promise.all([pa, pb]);
+    assert.notEqual(ra, rb);
+    ra.candidates.pop();
+    assert.equal(rb.candidates.length, 2, 'Subscriber mutation must not affect peer subscriber');
+    const rc = await e.predict(base);
+    assert.equal(rc.candidates.length, 2, 'Subscriber mutation must not corrupt cached candidates');
+
+    // Strict-catalog must honor caller dismissed list
+    const pStrict = e.predict({ ...base, profile: SAFETY_PROFILES.STRICT_CATALOG, dismissed: ['Run the unit tests'] });
+    jobs[1].resolve(okRaw);
+    const rStrict = await pStrict;
+    assert.equal(rStrict.status, 'none');
+    assert.equal(rStrict.reason, 'dismissed');
+
+    // Malformed non-iterable dismissed must settle cleanly without unhandled rejection
+    const pMalformed = e.predict({ ...base, bypassCache: true, dismissed: {} });
+    jobs[2].resolve(okRaw);
+    const rMalformed = await pMalformed;
+    assert.equal(rMalformed.status, 'ok');
+
+    // C4-01: dispose() awaits physical job settlement so backendCanceled is finalized before returning
+    const pDisp1 = e.predict({ ...base, turnRevision: 10 });
+    const pDisp2 = e.predict({ ...base, turnRevision: 11 });
+    await e.dispose();
+    await Promise.all([pDisp1, pDisp2]);
+    assert.equal(e.getStats().backendCanceled, 2);
+
+    // C4-02: Synchronous backend throw must not leak _inFlight entry
+    const syncEngine = new HeliumPredictorEngine({
+      voiceProfile: '',
+      backend: {
+        predict() {
+          throw new Error('sync boom');
+        },
+        async dispose() {},
+      },
+    });
+    const rSync = await syncEngine.predict(base);
+    assert.equal(rSync.status, 'error');
+    assert.equal(syncEngine.getStats().inFlight, 0);
+    await syncEngine.dispose();
   });
 });
