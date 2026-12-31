@@ -300,11 +300,19 @@
         if (text) items.push({ role: 'assistant', el, text });
       }
       if (items.length === 0) return null;
-      const lastItem = items[items.length - 1];
+      const merged = [];
+      for (const it of items) {
+        if (it.role === 'assistant' && merged.length > 0 && merged[merged.length - 1].role === 'assistant') {
+          if (merged[merged.length - 1].text !== it.text) merged[merged.length - 1].text += `\n\n${it.text}`;
+        } else {
+          merged.push({ role: it.role, text: it.text });
+        }
+      }
+      const lastItem = merged[merged.length - 1];
       if (!lastItem || lastItem.role !== 'assistant') return null;
 
-      const firstUser = items.find((it) => it.role === 'user');
-      const recent = items.slice(-6);
+      const firstUser = merged.find((it) => it.role === 'user');
+      const recent = merged.slice(-6);
       const turns = recent.map((it, idx) => {
         const isLast = idx === recent.length - 1;
         if (it.role === 'user') return { role: 'user', text: it.text.slice(-500) };
@@ -314,7 +322,7 @@
       });
       const lastUserText = [...turns].reverse().find((t) => t.role === 'user')?.text || '';
       const openingGoal = firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 500) : '';
-      const fullDigest = `${items.length}||${turns.map((t) => `${t.role}:${t.text}`).join('\n---\n')}`;
+      const fullDigest = `${merged.length}||${turns.map((t) => `${t.role}:${t.text}`).join('\n---\n')}`;
       return {
         fingerprint: `${hashText(pane.paneKey)}_${hashText(fullDigest)}`,
         turns,
