@@ -142,7 +142,7 @@ export function buildLaunchAgentPlist({
 export function buildLauncherInfoPlist({
   bundleId = DOCK_APP_BUNDLE_ID,
   displayName = 'Antigravity Ghost',
-  version = '1.0.0',
+  version = '1.1.0',
   hasIcon = true,
 } = {}) {
   const iconEntries = hasIcon

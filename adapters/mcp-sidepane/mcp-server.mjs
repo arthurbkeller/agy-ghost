@@ -373,7 +373,7 @@ export function createMcpServer({
             tools: {},
             resources: {},
           },
-          serverInfo: { name: 'agy-ghost', version: '1.0.0' },
+          serverInfo: { name: 'agy-ghost', version: '1.1.0' },
         };
       } else if (method === 'ping') {
         result = {};

@@ -22,14 +22,14 @@ The composer combines fragments of the latest assistant reply and keeps up to 6,
 
 *Rendered directly from [`adapters/desktop-cdp/composer-ghost.js`](./adapters/desktop-cdp/composer-ghost.js) on a synthetic turn: pulsing `Loading ghost prediction… XX%` -> bare `↓` cycling through 3 ranked angles (`↓ 1/3`..`3/3`) -> bare `→` populating an editable draft without auto-sending.*
 
-## Support & Verification Status (`v1.0.0`)
+## Support & Verification Status (`v1.1.0`)
 
-| Platform / Surface | Status in `v1.0.0` | Notes |
+| Platform / Surface | Status in `v1.1.0` | Notes |
 |---|---|---|
-| **macOS (Apple Silicon) + Opt-In Inline CDP (`install-mac`)** | Live-verified on Antigravity `v2.43.1` | Silent `LaunchAgent`, Dock launcher app, live `agy` Helium E2E, cold quit/reopen, and `SIGKILL` recovery verified on `v2.43.1` |
+| **macOS (Apple Silicon) + Opt-In Inline CDP (`install-mac`)** | Previously verified on Antigravity `v2.43.1` | Silent `LaunchAgent`, Dock launcher app, live `agy` Helium E2E, cold quit/reopen, and `SIGKILL` recovery verified with agy-ghost v1.0.0 |
 | **Zero-CDP MCP App Side Pane (`install-plugin`)** | Experimental (mock-host & unit tested) | Built on MCP Apps (`aux_pane`); `agy plugin validate --strict` passes with 0 warnings, but live Antigravity Desktop plugin loading is not yet field-tested |
 | **Linux (`start --cdp` / MCP Side Pane)** | Experimental (CI unit-tested) | Uses `~/.config/Antigravity/DevToolsActivePort`; launch Antigravity manually with `--remote-debugging-port=0` |
-| **Windows** | Unsupported in `v1.0.0` | POSIX process checks and file-mode hardening (`0600`/`0700`) are macOS/Linux only |
+| **Windows** | Unsupported in `v1.1.0` | POSIX process checks and file-mode hardening (`0600`/`0700`) are macOS/Linux only |
 
 ---
 
