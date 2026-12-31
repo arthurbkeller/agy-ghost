@@ -42,7 +42,7 @@ describe('packages/core invariants', () => {
 
   it('exports expected constants and profiles', () => {
     assert.equal(DEFAULT_MODEL, 'gemini-helium-low');
-    assert.equal(PROMPT_VERSION, 'tail-v2');
+    assert.equal(PROMPT_VERSION, 'tail-v3');
     assert.equal(SAFETY_PROFILES.CONSTRAINED_OPEN, 'constrained-open');
     assert.equal(SAFETY_PROFILES.STRICT_CATALOG, 'strict-catalog');
     assert.ok(Array.isArray(SAFE_CATALOG) && SAFE_CATALOG.length >= 12);
@@ -109,8 +109,10 @@ describe('projectTailV1 & buildPredictionRequest', () => {
     const strictReq = buildPredictionRequest(sample, { profile: SAFETY_PROFILES.STRICT_CATALOG });
     assert.equal(openReq.eligible, true);
     assert.ok(!openReq.userPrompt.includes('<allowed_catalog>'));
+    assert.ok(/minimal reasoning/i.test(openReq.systemPrompt));
     assert.ok(strictReq.userPrompt.includes('<allowed_catalog>'));
     assert.ok(strictReq.userPrompt.includes('Run the unit tests'));
+    assert.ok(/minimal reasoning/i.test(strictReq.systemPrompt));
   });
   it('clips oversized assistant replies keeping head+tail so closing confirmation traps survive, and blocks spoofed TailV1 objects', () => {
     const longReply =
