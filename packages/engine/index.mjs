@@ -132,7 +132,8 @@ export class HeliumPredictorEngine {
     }
 
     this._cache = new Map(); // cacheKey -> { expiresAt, result }
-    this._inFlight = new Map(); // scopeKey -> { cacheKey, controller, promise, subscribers }
+    this._inFlight = new Map(); // scopeKey -> { cacheKey, uiController, backendController, profile, promise, subscribers }
+    this._drainingControllers = new Set(); // active backend AbortControllers so dispose() cleans up soft-canceled turns
     this._stats = { cacheHits: 0, cacheMisses: 0, deduped: 0, canceled: 0 };
     this._disposed = false;
   }
@@ -217,16 +218,32 @@ export class HeliumPredictorEngine {
     return this.backend.primeStandby(normalized);
   }
 
-  cancel(conversationIdOrScope) {
+  _cancelFlight(flight, reason, { hard = false } = {}) {
+    if (!flight) return;
+    if (this._inFlight.get(flight.scopeKey) === flight) {
+      this._inFlight.delete(flight.scopeKey);
+    }
+    if (!flight.uiController.signal.aborted) {
+      flight.uiController.abort(reason);
+    }
+    // Keep persistent agy workers warm on routine UI cancel so the in-flight turn
+    // settles cleanly into cache instead of SIGKILLing a 22k-token warm session.
+    const shouldAbortBackend = hard || this.providerName !== 'agy';
+    if (shouldAbortBackend && !flight.backendController.signal.aborted) {
+      flight.backendController.abort(reason);
+    }
+    this._stats.canceled++;
+  }
+
+  cancel(conversationIdOrScope, options = {}) {
     if (!conversationIdOrScope) return 0;
+    const hard = Boolean(options?.hard);
     let canceled = 0;
     if (typeof conversationIdOrScope === 'string') {
-      for (const [scopeKey, flight] of this._inFlight.entries()) {
+      for (const [, flight] of [...this._inFlight.entries()]) {
         if (flight.conversationId === conversationIdOrScope) {
-          flight.controller.abort(new Error('Canceled'));
-          this._inFlight.delete(scopeKey);
+          this._cancelFlight(flight, new Error('Canceled'), { hard });
           canceled++;
-          this._stats.canceled++;
         }
       }
       return canceled;
@@ -234,10 +251,8 @@ export class HeliumPredictorEngine {
     const scopeKey = createScopeKey(this._scopeFrom(conversationIdOrScope));
     const flight = this._inFlight.get(scopeKey);
     if (flight) {
-      flight.controller.abort(new Error('Canceled'));
-      this._inFlight.delete(scopeKey);
+      this._cancelFlight(flight, new Error('Canceled'), { hard });
       canceled++;
-      this._stats.canceled++;
     }
     return canceled;
   }
@@ -411,33 +426,35 @@ export class HeliumPredictorEngine {
     }
     this._stats.cacheMisses++;
 
-    // Coalesce identical in-flight turn or cancel superseded turn on same conversation
+    // Coalesce identical in-flight turn or soft-cancel superseded turn on same conversation
     const existing = this._inFlight.get(scopeKey);
     if (existing) {
       if (existing.cacheKey === cacheKey) {
         this._stats.deduped++;
         return this._attachSubscriber(existing, params.signal);
       }
-      existing.controller.abort(new Error('Superseded by newer turn'));
-      this._inFlight.delete(scopeKey);
-      this._stats.canceled++;
+      this._cancelFlight(existing, new Error('Superseded by newer turn'));
     }
 
-    const controller = new AbortController();
+    const uiController = new AbortController();
+    const backendController = new AbortController();
     const flight = {
       scopeKey,
       conversationId: scope.conversationId,
       cacheKey,
-      controller,
+      profile,
+      uiController,
+      backendController,
       subscribers: 0,
       promise: null,
     };
 
+    this._drainingControllers.add(backendController);
     flight.promise = (async () => {
       try {
         const raw = this.providerName === 'gemini-api'
-          ? await this.backend.predict(request, { signal: controller.signal })
-          : await this.backend.predict(scope, request, { signal: controller.signal });
+          ? await this.backend.predict(request, { signal: backendController.signal })
+          : await this.backend.predict(scope, request, { signal: backendController.signal });
 
         if (raw?.toolKilled) {
           return {
@@ -481,10 +498,12 @@ export class HeliumPredictorEngine {
           toolKilled: false,
         };
 
-        this._cacheSet(cacheKey, finalResult);
+        if (!this._disposed) {
+          this._cacheSet(cacheKey, finalResult);
+        }
         return finalResult;
       } catch (err) {
-        const isAbort = controller.signal.aborted || err?.name === 'AbortError';
+        const isAbort = backendController.signal.aborted || uiController.signal.aborted || err?.name === 'AbortError';
         return {
           ok: false,
           suggestion: null,
@@ -501,6 +520,7 @@ export class HeliumPredictorEngine {
           toolKilled: false,
         };
       } finally {
+        this._drainingControllers.delete(backendController);
         if (this._inFlight.get(scopeKey) === flight) {
           this._inFlight.delete(scopeKey);
         }
@@ -513,47 +533,50 @@ export class HeliumPredictorEngine {
 
   _attachSubscriber(flight, callerSignal) {
     flight.subscribers++;
-    if (!callerSignal) {
-      return flight.promise.finally(() => {
-        flight.subscribers = Math.max(0, flight.subscribers - 1);
-      });
-    }
     return new Promise((resolve) => {
-      const onCallerAbort = () => {
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        flight.uiController.signal.removeEventListener('abort', onUiAbort);
+        if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
         flight.subscribers = Math.max(0, flight.subscribers - 1);
-        if (flight.subscribers === 0 && !flight.controller.signal.aborted) {
-          flight.controller.abort(callerSignal.reason ?? new Error('All subscribers aborted'));
-          if (this._inFlight.get(flight.scopeKey) === flight) {
-            this._inFlight.delete(flight.scopeKey);
-          }
-          this._stats.canceled++;
+        resolve(res);
+      };
+      const canceledPayload = () => ({
+        ok: false,
+        suggestion: null,
+        candidates: [],
+        value: 'NONE',
+        status: 'canceled',
+        reason: 'canceled',
+        cached: false,
+        latencyMs: 0,
+        provider: this.providerName,
+        model: this.model,
+        profile: flight.profile ?? this.safetyProfile,
+        usage: null,
+        toolKilled: false,
+      });
+      const onUiAbort = () => done(canceledPayload());
+      const onCallerAbort = () => {
+        done(canceledPayload());
+        if (flight.subscribers === 0 && !flight.uiController.signal.aborted) {
+          this._cancelFlight(flight, callerSignal.reason ?? new Error('All subscribers aborted'));
         }
-        resolve({
-          ok: false,
-          suggestion: null,
-          value: 'NONE',
-          status: 'canceled',
-          reason: 'canceled',
-          cached: false,
-          latencyMs: 0,
-          provider: this.providerName,
-          model: this.model,
-          profile: this.safetyProfile,
-          usage: null,
-          toolKilled: false,
-        });
       };
 
-      if (callerSignal.aborted) {
+      if (flight.uiController.signal.aborted) {
+        onUiAbort();
+        return;
+      }
+      if (callerSignal?.aborted) {
         onCallerAbort();
         return;
       }
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      flight.promise.then((res) => {
-        callerSignal.removeEventListener('abort', onCallerAbort);
-        flight.subscribers = Math.max(0, flight.subscribers - 1);
-        resolve(res);
-      });
+      flight.uiController.signal.addEventListener('abort', onUiAbort, { once: true });
+      if (callerSignal) callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      flight.promise.then((res) => done(res));
     });
   }
 
@@ -588,9 +611,14 @@ export class HeliumPredictorEngine {
   async dispose() {
     this._disposed = true;
     for (const [, flight] of this._inFlight.entries()) {
-      flight.controller.abort(new Error('Engine disposed'));
+      flight.uiController.abort(new Error('Engine disposed'));
+      flight.backendController.abort(new Error('Engine disposed'));
     }
     this._inFlight.clear();
+    for (const ctrl of this._drainingControllers) {
+      ctrl.abort(new Error('Engine disposed'));
+    }
+    this._drainingControllers.clear();
     this._cache.clear();
     if (typeof this.backend.dispose === 'function') {
       await this.backend.dispose();
