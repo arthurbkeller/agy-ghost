@@ -16,7 +16,7 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_STATE_DIR = join(homedir(), '.gemini', 'antigravity', 'agy-ghost');
 export const DEFAULT_MAX_WORKERS = 6;
-export const DEFAULT_MAX_TURNS_PER_WORKER = 12;
+export const DEFAULT_MAX_TURNS_PER_WORKER = 8;
 export const DEFAULT_IDLE_TIMEOUT_MS = 12 * 60 * 1000;
 export const DEFAULT_TURN_TIMEOUT_MS = 18000;
 export const DEFAULT_COLD_TURN_TIMEOUT_MS = 35000;
