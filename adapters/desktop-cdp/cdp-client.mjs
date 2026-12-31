@@ -19,7 +19,7 @@ export const ALLOWED_CDP_BINDINGS = Object.freeze(['__agyGhostRequest']);
 export const ALLOWED_ACTIONS = Object.freeze(['predict', 'prewarm', 'cancel']);
 export const MAX_BINDING_PAYLOAD_BYTES = 24 * 1024;
 export const MAX_TURNS = 8;
-export const MAX_TURN_TEXT_CHARS = 2000;
+export const MAX_TURN_TEXT_CHARS = 6500;
 
 const REQUEST_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const PORT_LINE_RE = /^\d{1,5}$/;
