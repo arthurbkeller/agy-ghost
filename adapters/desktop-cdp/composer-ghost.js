@@ -316,9 +316,10 @@
       const recent = merged.slice(-6);
       const turns = recent.map((it, idx) => {
         const isLast = idx === recent.length - 1;
-        if (it.role === 'user') return { role: 'user', text: it.text.slice(-500) };
-        const maxLen = isLast ? 1600 : 700;
-        const clipped = it.text.length <= maxLen ? it.text : `${it.text.slice(0, Math.min(400, Math.floor(maxLen * 0.3)))}\n...\n${it.text.slice(-(maxLen - Math.min(400, Math.floor(maxLen * 0.3)) - 5))}`;
+        if (it.role === 'user') return { role: 'user', text: it.text.slice(-600) };
+        const maxLen = isLast ? 6000 : 800;
+        const headLen = Math.min(1200, Math.floor((maxLen - 5) * 0.22));
+        const clipped = it.text.length <= maxLen ? it.text : `${it.text.slice(0, headLen)}\n...\n${it.text.slice(-(maxLen - headLen - 5))}`;
         return { role: 'assistant', text: clipped };
       });
       const lastUserText = [...turns].reverse().find((t) => t.role === 'user')?.text || '';

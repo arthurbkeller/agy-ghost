@@ -2127,6 +2127,55 @@ test('Repeated standardized assistant footer does not collide fingerprints, and 
   assert.equal(pane.host.querySelectorAll('.agy-ghost-overlay').length, 0);
 });
 
+test('extractLatestTurn coalesces multi-fragment assistant turns, preserves full 4500-char action plans, and drops stale openingGoal in long chats', () => {
+  const h = createGhostHarness();
+  const pane = h.makePane({ cid: 'conv-plan-8888' });
+  pane.userMsg.remove();
+  pane.assistantMsg.remove();
+
+  // Build a 5-turn conversation (so Turn 1's openingGoal is stale) ending with a 2-fragment 4500-char Neon action plan
+  for (let i = 1; i <= 5; i++) {
+    const u = h.doc.createElement('div');
+    u.setAttribute('data-testid', 'user-message-content');
+    u.textContent = i === 1 ? 'Obsolete turn one topic from yesterday' : `Follow-up turn ${i} on current task`;
+    pane.container.appendChild(u);
+
+    const a1 = h.doc.createElement('div');
+    a1.setAttribute('data-markdown-root', 'true');
+    a1.textContent = i === 5
+      ? 'Reviewed all five modules cleanly. ' + 'Detailed architecture finding. '.repeat(110)
+      : `Completed step ${i}.`;
+    pane.container.appendChild(a1);
+
+    if (i === 5) {
+      const a2 = h.doc.createElement('div');
+      a2.setAttribute('data-markdown-root', 'true');
+      a2.textContent = 'Action Plan:\n1. Raise the last assistant cap to 6000 chars.\n2. Run the live Helium benchmark.';
+      pane.container.appendChild(a2);
+    }
+  }
+
+  const cancelBtn = h.doc.createElement('button');
+  cancelBtn.setAttribute('data-tooltip-id', 'input-send-button-cancel-tooltip');
+  pane.container.appendChild(cancelBtn);
+
+  const api = h.mount({ idleDwellMs: 5000 });
+  try {
+    cancelBtn.hidden = true;
+    api.reconcile();
+    const req = h.requests.find((r) => r.action === 'predict');
+    assert.ok(req, 'Expected predict request');
+    assert.equal(req.openingGoal, '', 'Stale openingGoal must be dropped once conversation exceeds 4 user turns');
+    const lastTurn = req.turns[req.turns.length - 1];
+    assert.equal(lastTurn.role, 'assistant');
+    assert.ok(lastTurn.text.length > 3500 && lastTurn.text.length <= 6000, `Expected full coalesced plan, got len=${lastTurn.text.length}`);
+    assert.ok(lastTurn.text.includes('Reviewed all five modules cleanly.'), 'First assistant fragment must be coalesced');
+    assert.ok(lastTurn.text.includes('Raise the last assistant cap to 6000 chars.'), 'Closing action plan fragment must be preserved');
+  } finally {
+    api.cleanup();
+  }
+});
+
 test('CdpTargetSession fails closed on Runtime.evaluate exceptionDetails during mount and deliver', async () => {
   let throwOnDeliver = false;
   class ExceptionMockWs {
