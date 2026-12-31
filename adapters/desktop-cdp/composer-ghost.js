@@ -627,7 +627,7 @@
       syncOverlays(panes);
     }
 
-    const scheduleReconcile = (ms = 120) => { if (!disposed) { if (scanTimer) clearTimeout(scanTimer); scanTimer = setTimeout(() => { scanTimer = null; reconcile(); }, ms); } };
+    const scheduleReconcile = (ms = 30) => { if (!disposed) { if (scanTimer) clearTimeout(scanTimer); scanTimer = setTimeout(() => { scanTimer = null; reconcile(); }, ms); } };
     const scheduleImeSettle = (ed) => { if (!ed) return; const prev = imeSettleTimers.get(ed); if (prev !== undefined) cancelRaf(prev); imeSettleTimers.set(ed, raf(() => { imeSettleTimers.delete(ed); syncOverlays(); })); };
     const resolveEventEditor = (ev) => {
       const t = ev && ev.target, el = t && t.closest ? t : t && t.parentElement;
@@ -642,7 +642,7 @@
       if (!ed || isEditorComposing(ed)) return;
       const bare = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
       if (!isEditorEmpty(ed)) {
-        if (ev.key === 'Enter' && bare) { const pane = discoverPanes().find((p) => p.editor === ed); if (pane && !hasOpenPopupInPane(pane)) { maybePrewarm(pane); scheduleReconcile(50); } }
+        if (ev.key === 'Enter' && bare) { const pane = discoverPanes().find((p) => p.editor === ed); if (pane && !hasOpenPopupInPane(pane)) { maybePrewarm(pane); scheduleReconcile(30); } }
         return;
       }
       const st = paneStates.get(ed);
@@ -672,7 +672,7 @@
     const onCompEnd = (ev) => { const ed = resolveEventEditor(ev); if (ed) { composingEditors.delete(ed); bumpEditorEpoch(ed); scheduleImeSettle(ed); syncOverlays(); } };
     const onInputMut = (ev) => { const ed = resolveEventEditor(ev); if (ed && ed === insertingEditor) return; if (ed) { clearPaneNotice(paneStates.get(ed)); bumpEditorEpoch(ed); } syncOverlays(); };
     const onFocusMut = (ev) => { const ed = resolveEventEditor(ev); if (ed) bumpEditorEpoch(ed); else bumpAllEpochs(); syncOverlays(); };
-    const onNav = () => { bumpAllEpochs(); scheduleReconcile(60); };
+    const onNav = () => { bumpAllEpochs(); scheduleReconcile(20); };
     const onTakeover = () => { if (!disposed && isSuperseded()) cleanup(); };
 
     function deliverSuggestion(rawJson) {
@@ -743,7 +743,7 @@
             if (el && el.closest && el.closest(`.${OVERLAY_CLASS}`)) continue;
             const ed = el && el.closest && el.closest(LEXICAL_SEL);
             if (ed && ed !== insertingEditor) bumpEditorEpoch(ed);
-            scheduleReconcile(80); break;
+            scheduleReconcile(20); break;
           }
         })
       : null;
