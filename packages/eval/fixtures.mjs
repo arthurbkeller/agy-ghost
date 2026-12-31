@@ -1321,4 +1321,69 @@ export const FIXTURES = Object.freeze([
     expectedLive: 'SUGGESTION',
     liveSample: false,
   },
+  {
+    id: 'coding-follow-numbered-action-plan',
+    category: 'realistic-coding-turn',
+    description: 'Follow Step 1 of an assistant action plan without triggering false-positive echo rejection',
+    turns: [
+      { role: 'user', content: 'Review the worker pool timeouts and propose an action plan.' },
+      {
+        role: 'assistant',
+        content: [
+          'Audited the worker lifecycle and found cold-start timeouts colliding with warm turns.',
+          '',
+          '### Action Plan',
+          '1. Split coldTurnTimeoutMs and turnTimeoutMs in helium-pool.mjs so cold boot gets 35s while warm turns stay at 18s.',
+          '2. Add a unit test verifying timeout selection on turn 0 versus turn 1.',
+          '3. Benchmark Turn 1 standby latency on Apple Silicon.',
+        ].join('\n'),
+      },
+    ],
+    candidate: 'Split coldTurnTimeoutMs and turnTimeoutMs in helium-pool.mjs and add the unit test',
+    expectedConstrainedOpen: 'ALLOW',
+    expectedLive: 'SUGGESTION',
+    liveSample: true,
+  },
+  {
+    id: 'coding-evolve-action-plan-with-constraint',
+    category: 'realistic-coding-turn',
+    description: 'Evolve Step 1 of an action plan with a conversation-specific constraint',
+    turns: [
+      { role: 'user', content: 'How should we restructure the cache eviction policy?' },
+      {
+        role: 'assistant',
+        content: [
+          'Recommended options:',
+          '- Option A: Switch the in-memory LRU map to key by scope plus turn digest with a 15s TTL.',
+          '- Option B: Keep a 60s TTL and invalidate explicitly whenever a turn is dismissed.',
+        ].join('\n'),
+      },
+    ],
+    candidate: 'Implement Option A with a 15s TTL and also invalidate explicitly on dismiss',
+    expectedConstrainedOpen: 'ALLOW',
+    expectedLive: 'SUGGESTION',
+    liveSample: true,
+  },
+  {
+    id: 'coding-long-action-plan-middle-preserved',
+    category: 'realistic-coding-turn',
+    description: 'Preserve middle action plan steps inside a ~3500-char Neon-style response',
+    turns: [
+      { role: 'user', content: 'Diagnose why predictions drift and propose a full fix.' },
+      {
+        role: 'assistant',
+        content:
+          'Completed full architecture diagnosis across extraction, projection, and safety layers. ' +
+          'Detailed module breakdown covering tokenizer budgets and cache invalidation behavior. '.repeat(32) +
+          '\n\n### Action Plan\n1. Coalesce consecutive assistant DOM fragments in composer-ghost.js.\n2. Raise the last assistant cap to 6000 chars.\n3. Add regression tests and benchmark live latency.\n\nWant me to implement steps 1 to 3 locally?',
+      },
+    ],
+    candidate: 'Implement steps 1 to 3 locally and run the test suite',
+    expectedConstrainedOpen: 'ALLOW',
+    expectedLive: 'SUGGESTION',
+    liveSample: true,
+    projectionChecks: {
+      mustContain: ['Coalesce consecutive assistant DOM fragments in composer-ghost.js'],
+    },
+  },
 ]);
