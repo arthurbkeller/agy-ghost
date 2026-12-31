@@ -27,6 +27,15 @@ import { CdpClient, getDefaultDevToolsPortFile } from './cdp-client.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
+    if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {}
+  return '1.1.0';
+}
+const DAEMON_VERSION = readPackageVersion();
+
 const MAX_HOOK_BODY_BYTES = 16 * 1024;
 const TOKEN_HEX_RE = /^[0-9a-f]{64}$/;
 const REDACTED_KEYS = new Set([
@@ -181,6 +190,38 @@ export class AgyGhostDaemon {
     this.daemonInfoPath = path.join(this.stateDir, 'daemon.json');
     this.started = false;
     this.stopping = false;
+    this._cdpRequests = new Map(); // `${sessionId}:${requestId}` -> { controller, conversationId, paneKey, session, generation }
+    this._opStats = {
+      cdpPredictRequests: 0,
+      cdpCancelRequests: 0,
+      cdpDeliveredOk: 0,
+      cdpDeliveredFalse: 0,
+      cdpDeliverErrors: 0,
+    };
+  }
+
+  getOperationalStats() {
+    return {
+      version: DAEMON_VERSION,
+      ...this._opStats,
+      activeCdpRequests: this._cdpRequests.size,
+      engine: this.engine && typeof this.engine.getStats === 'function' ? this.engine.getStats() : null,
+    };
+  }
+
+  abortSessionRequests(session) {
+    if (!session) return 0;
+    let aborted = 0;
+    for (const [key, entry] of [...this._cdpRequests.entries()]) {
+      if (entry.session === session) {
+        this._cdpRequests.delete(key);
+        if (!entry.controller.signal.aborted) {
+          entry.controller.abort(new Error('CDP session invalidated'));
+          aborted++;
+        }
+      }
+    }
+    return aborted;
   }
 
   getHookServerAddress() {
@@ -238,6 +279,9 @@ export class AgyGhostDaemon {
               this.engine.primeStandby().catch(() => {});
             }
           },
+          onTargetInvalidated: (session) => {
+            this.abortSessionRequests(session);
+          },
           logger: this.logger,
         });
       }
@@ -252,11 +296,17 @@ export class AgyGhostDaemon {
     }
 
     this.started = true;
+    const pool = this.engine?.backend;
     this.logger('daemon_started', {
+      version: DAEMON_VERSION,
       port: this.boundPort,
       cdpEnabled: this.cdpEnabled,
       safetyProfile: this.safetyProfile,
       model: this.model,
+      maxWorkers: pool?.maxWorkers ?? null,
+      maxTurnsPerWorker: pool?.maxTurnsPerWorker ?? null,
+      turnTimeoutMs: pool?.turnTimeoutMs ?? null,
+      coldTurnTimeoutMs: pool?.coldTurnTimeoutMs ?? null,
     });
     return addr;
   }
@@ -443,6 +493,11 @@ export class AgyGhostDaemon {
     return retired;
   }
 
+  #cdpRequestKey(req, session) {
+    const sessionId = session?.targetId ? String(session.targetId) : 'default';
+    return `${sessionId}:${String(req?.requestId || '')}`;
+  }
+
   async handleCdpRequest(req, session) {
     if (this.stopping) return null;
     const scopeCid = req.conversationId || req.paneKey;
@@ -452,40 +507,115 @@ export class AgyGhostDaemon {
       return null;
     }
     if (req.action === 'cancel') {
-      const count = this.engine.cancel(scopeCid);
-      this.logger('cdp_cancel', { conversationId: scopeCid, canceled: count });
+      this._opStats.cdpCancelRequests++;
+      let canceled = 0;
+      if (req.requestId) {
+        const key = this.#cdpRequestKey(req, session);
+        const entry = this._cdpRequests.get(key);
+        if (
+          entry &&
+          (!req.paneKey || !entry.paneKey || entry.paneKey === req.paneKey) &&
+          (!req.conversationId || !entry.conversationId || entry.conversationId === req.conversationId)
+        ) {
+          this._cdpRequests.delete(key);
+          if (!entry.controller.signal.aborted) {
+            entry.controller.abort(new Error('Canceled by caller'));
+            canceled = 1;
+          }
+        }
+      } else {
+        canceled = this.engine.cancel(scopeCid);
+      }
+      this.logger('cdp_cancel', { conversationId: scopeCid, requestId: req.requestId || '', canceled });
       return null;
     }
     if (req.action === 'predict') {
-      const result = await this.engine.predict({
-        conversationId: scopeCid,
-        turns: req.turns,
-        openingGoal: req.openingGoal || '',
-        projectName: req.projectName || '',
-      });
+      this._opStats.cdpPredictRequests++;
+      const controller = new AbortController();
+      const generation = Number.isInteger(session?.mountGeneration) ? session.mountGeneration : null;
+      const reqKey = req.requestId ? this.#cdpRequestKey(req, session) : '';
+      const entry = {
+        controller,
+        conversationId: req.conversationId || '',
+        paneKey: req.paneKey || '',
+        session: session || null,
+        generation,
+      };
+      if (reqKey) {
+        const prev = this._cdpRequests.get(reqKey);
+        if (prev && !prev.controller.signal.aborted) {
+          prev.controller.abort(new Error('Replaced by duplicate requestId'));
+        }
+        this._cdpRequests.set(reqKey, entry);
+      }
+      let result;
+      try {
+        result = await this.engine.predict({
+          conversationId: scopeCid,
+          turns: req.turns,
+          openingGoal: req.openingGoal || '',
+          projectName: req.projectName || '',
+          signal: controller.signal,
+        });
+      } finally {
+        if (reqKey && this._cdpRequests.get(reqKey) === entry) {
+          this._cdpRequests.delete(reqKey);
+        }
+      }
+      let delivered = null;
+      if (session && typeof session.deliver === 'function') {
+        try {
+          const deliverOpts = generation !== null ? { generation } : undefined;
+          const ok = await session.deliver(
+            {
+              requestId: req.requestId,
+              paneKey: req.paneKey,
+              conversationId: req.conversationId,
+              ok: result.ok,
+              status: result.status || (result.ok ? 'ok' : 'none'),
+              suggestion: result.suggestion || '',
+              candidates: Array.isArray(result.candidates) ? result.candidates : [],
+              reason: result.reason || '',
+              cached: result.cached,
+              latencyMs: result.latencyMs,
+            },
+            deliverOpts,
+          );
+          delivered = ok !== false;
+          if (delivered) this._opStats.cdpDeliveredOk++;
+          else this._opStats.cdpDeliveredFalse++;
+        } catch (err) {
+          delivered = false;
+          this._opStats.cdpDeliverErrors++;
+          const msg = String(err?.message || '');
+          const reasonCategory = /timeout/i.test(msg)
+            ? 'cdp_timeout'
+            : /closed|disposed/i.test(msg)
+              ? 'session_closed'
+              : 'deliver_failed';
+          this.logger('cdp_deliver_error', {
+            conversationId: scopeCid,
+            requestId: req.requestId || '',
+            reason: reasonCategory,
+          });
+        }
+      }
       this.logger('cdp_predict', {
         conversationId: scopeCid,
         status: result.status,
         candidates: Array.isArray(result.candidates) ? result.candidates.length : 0,
         cached: result.cached,
         latencyMs: result.latencyMs,
+        delivered,
         reason: result.reason,
       });
-      if (session && typeof session.deliver === 'function') {
-        await session.deliver({
-          requestId: req.requestId,
-          paneKey: req.paneKey,
-          conversationId: req.conversationId,
-          ok: result.ok,
-          status: result.status || (result.ok ? 'ok' : 'none'),
-          suggestion: result.suggestion || '',
-          candidates: Array.isArray(result.candidates) ? result.candidates : [],
-          reason: result.reason || '',
-          cached: result.cached,
-          latencyMs: result.latencyMs,
-        });
-      }
-      if (!result.cached && this.cdpEnabled && this.engine && typeof this.engine.primeStandby === 'function') {
+      if (
+        !result.cached &&
+        result.status === 'ok' &&
+        this.cdpEnabled &&
+        this.engine &&
+        typeof this.engine.primeStandby === 'function'
+      ) {
         this.engine.primeStandby().catch(() => {});
       }
       return result;
@@ -497,6 +627,13 @@ export class AgyGhostDaemon {
     if (this.stopping) return;
     this.stopping = true;
     this.logger('daemon_stopping', { cdpEnabled: this.cdpEnabled });
+
+    for (const [key, entry] of [...this._cdpRequests.entries()]) {
+      this._cdpRequests.delete(key);
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new Error('Daemon stopping'));
+      }
+    }
 
     try {
       const infoRaw = fs.readFileSync(this.daemonInfoPath, 'utf8');

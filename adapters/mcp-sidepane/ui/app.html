@@ -504,11 +504,22 @@
         }
       }
 
+      function dropQueuedPrediction(reason = 'Prediction canceled') {
+        if (state.queuedToolCall && state.queuedToolCall.name === 'ghost_predict') {
+          const queued = state.queuedToolCall;
+          state.queuedToolCall = null;
+          queued.reject(new Error(reason));
+          return true;
+        }
+        return false;
+      }
+
       async function cancelPrediction() {
         const cid = state.activePredictCid || state.boundConversationId;
         state.predictSeq++;
         state.predicting = false;
         state.activePredictCid = '';
+        dropQueuedPrediction('Prediction canceled');
         setStatus('Canceled', '');
         els.predictionMeta.textContent = 'Prediction canceled.';
         syncActionButtons();
@@ -570,6 +581,7 @@
           state.predictSeq++;
           state.predicting = false;
           state.activePredictCid = '';
+          dropQueuedPrediction('Canceled by host');
           setStatus('Canceled', '');
           syncActionButtons();
         }
@@ -577,10 +589,13 @@
 
       // UI event listeners
       els.convSelect.addEventListener('change', () => {
+        const wasPredicting = state.predicting;
         state.boundConversationId = els.convSelect.value;
         state.predictSeq++;
         state.predicting = false;
         state.activePredictCid = '';
+        dropQueuedPrediction('Conversation changed');
+        if (wasPredicting) setStatus('Ready', 'ok');
         syncActionButtons();
       });
 
@@ -589,16 +604,34 @@
       });
 
       els.profConstrained.addEventListener('click', async () => {
+        const wasPredicting = state.predicting;
         setProfileUi('constrained-open', { lock: true });
         state.predictSeq++;
+        state.predicting = false;
+        state.activePredictCid = '';
+        dropQueuedPrediction('Safety profile changed');
+        if (wasPredicting) {
+          setStatus('Ready', 'ok');
+          els.predictionMeta.textContent = 'Safety profile changed.';
+        }
+        syncActionButtons();
         try {
           await callServerTool('ghost_set_profile', { viewId, safetyProfile: 'constrained-open' });
         } catch {}
       });
 
       els.profStrict.addEventListener('click', async () => {
+        const wasPredicting = state.predicting;
         setProfileUi('strict-catalog', { lock: true });
         state.predictSeq++;
+        state.predicting = false;
+        state.activePredictCid = '';
+        dropQueuedPrediction('Safety profile changed');
+        if (wasPredicting) {
+          setStatus('Ready', 'ok');
+          els.predictionMeta.textContent = 'Safety profile changed.';
+        }
+        syncActionButtons();
         try {
           await callServerTool('ghost_set_profile', { viewId, safetyProfile: 'strict-catalog' });
         } catch {}

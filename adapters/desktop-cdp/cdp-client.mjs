@@ -268,16 +268,21 @@ export class CdpTargetSession {
     targetId,
     wsUrl,
     WebSocketImpl = globalThis.WebSocket,
+    onInvalidated = null,
     logger = () => {},
   }) {
     this.targetId = String(targetId || '');
     this.wsUrl = validateLoopbackWsUrl(wsUrl);
     this.WebSocketImpl = WebSocketImpl;
+    this.onInvalidated = typeof onInvalidated === 'function' ? onInvalidated : null;
     this.logger = logger;
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
     this.isolatedContextId = null;
+    this.mountGeneration = 0;
+    this._mountPromise = null;
+    this._remountPending = false;
     this.registeredBindings = new Set();
     this.onRequest = null;
     this.runtimeScript = '';
@@ -340,6 +345,8 @@ export class CdpTargetSession {
       ws.addEventListener('error', () => finish(new Error('CDP WebSocket connection error')));
       ws.addEventListener('close', () => {
         this.closed = true;
+        this.mountGeneration++;
+        this.#notifyInvalidated();
         finish(new Error('CDP WebSocket closed before open'));
         this.#rejectAllPending(new Error('CDP WebSocket closed'));
       });
@@ -394,7 +401,46 @@ export class CdpTargetSession {
 
     await this.send('Page.enable');
     await this.send('Runtime.enable');
-    await this.#mountInTopFrame();
+    await this.#runSerializedMount();
+  }
+
+  #notifyInvalidated() {
+    if (!this.onInvalidated) return;
+    try {
+      this.onInvalidated(this);
+    } catch {}
+  }
+
+  #runSerializedMount() {
+    if (this._mountPromise) {
+      this._remountPending = true;
+      return this._mountPromise;
+    }
+    this._mountPromise = (async () => {
+      let lastErr = null;
+      do {
+        this._remountPending = false;
+        if (this.closed) return;
+        this.mountGeneration++;
+        this.isolatedContextId = null;
+        this.#notifyInvalidated();
+        try {
+          await this.#mountInTopFrame();
+          lastErr = null;
+        } catch (err) {
+          lastErr = err;
+          this.isolatedContextId = null;
+          if (!this._remountPending || this.closed) {
+            throw err;
+          }
+          this.logger('remount_error', { targetId: this.targetId, reason: err?.message || 'remount_failed' });
+        }
+      } while (this._remountPending && !this.closed);
+      if (lastErr) throw lastErr;
+    })().finally(() => {
+      this._mountPromise = null;
+    });
+    return this._mountPromise;
   }
 
   async #mountInTopFrame() {
@@ -448,8 +494,11 @@ export class CdpTargetSession {
     }
   }
 
-  async deliver(response) {
+  async deliver(response, opts = {}) {
     if (this.closed || !Number.isInteger(this.isolatedContextId)) return false;
+    if (opts && Number.isInteger(opts.generation) && opts.generation !== this.mountGeneration) {
+      return false;
+    }
     const safeResponse = {
       requestId: String(response?.requestId || ''),
       paneKey: String(response?.paneKey || ''),
@@ -498,6 +547,8 @@ export class CdpTargetSession {
       }
     }
     this.closed = true;
+    this.mountGeneration++;
+    this.#notifyInvalidated();
     this.isolatedContextId = null;
     this.#rejectAllPending(new Error('CDP session disposed'));
     if (this.ws) {
@@ -555,7 +606,7 @@ export class CdpTargetSession {
     }
 
     if (msg.method === 'Page.frameNavigated' && msg.params?.frame && !msg.params.frame.parentId) {
-      this.#mountInTopFrame().catch((err) => {
+      this.#runSerializedMount().catch((err) => {
         this.logger('remount_error', { targetId: this.targetId, reason: err.message });
       });
     }
@@ -579,6 +630,7 @@ export class CdpClient {
     onRequest = null,
     onWake = null,
     onTargetAttached = null,
+    onTargetInvalidated = null,
     fetchImpl = globalThis.fetch,
     WebSocketImpl = globalThis.WebSocket,
     pollIntervalMs = 2500,
@@ -594,6 +646,7 @@ export class CdpClient {
     this.onRequest = onRequest;
     this.onWake = typeof onWake === 'function' ? onWake : null;
     this.onTargetAttached = typeof onTargetAttached === 'function' ? onTargetAttached : null;
+    this.onTargetInvalidated = typeof onTargetInvalidated === 'function' ? onTargetInvalidated : null;
     this.fetchImpl = fetchImpl;
     this.WebSocketImpl = WebSocketImpl;
     this.pollIntervalMs = pollIntervalMs;
@@ -605,6 +658,7 @@ export class CdpClient {
     this.pollTimer = null;
     this.disposed = false;
     this._syncPromise = null;
+    this._pendingForceProbe = false;
     this._lastPollErr = '';
     this._lastPollAt = 0;
   }
@@ -651,8 +705,18 @@ export class CdpClient {
 
   syncTargets(opts = {}) {
     if (this.disposed) return Promise.resolve(0);
+    if (opts?.forceProbe) this._pendingForceProbe = true;
     if (this._syncPromise) return this._syncPromise;
-    this._syncPromise = this.#syncTargetsOnce(opts).finally(() => {
+    this._syncPromise = (async () => {
+      let lastAttached = 0;
+      while (!this.disposed) {
+        const forceProbe = this._pendingForceProbe;
+        this._pendingForceProbe = false;
+        lastAttached = await this.#syncTargetsOnce({ forceProbe });
+        if (!this._pendingForceProbe) break;
+      }
+      return lastAttached;
+    })().finally(() => {
       this._syncPromise = null;
     });
     return this._syncPromise;
@@ -678,8 +742,9 @@ export class CdpClient {
 
     for (const [id, session] of this.sessions.entries()) {
       const target = targetsById.get(id);
-      let alive = Boolean(target && session.wsUrl === target.wsUrl && session.isSocketOpen());
-      if (alive && forceProbe) {
+      const hasRuntimeOrMounting = Number.isInteger(session.isolatedContextId) || Boolean(session._mountPromise);
+      let alive = Boolean(target && session.wsUrl === target.wsUrl && session.isSocketOpen() && hasRuntimeOrMounting);
+      if (alive && forceProbe && !session._mountPromise) {
         alive = await session.probe(2000);
         if (!alive) this.logger('cdp_stale_session_evicted', { targetId: id });
       }
@@ -701,6 +766,7 @@ export class CdpClient {
         targetId: target.id,
         wsUrl: target.wsUrl,
         WebSocketImpl: this.WebSocketImpl,
+        onInvalidated: this.onTargetInvalidated,
         logger: this.logger,
       });
       try {

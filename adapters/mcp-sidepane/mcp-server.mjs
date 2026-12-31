@@ -116,14 +116,16 @@ export function createMcpServer({
       stateDir,
     });
 
-  // Per-view explicit state: viewId -> { conversationId, safetyProfile }
+  // Per-view explicit state: viewId -> { conversationId, safetyProfile, activeController, activeConversationId }
   const viewStates = new Map();
+  // In-flight JSON-RPC request cancellation map: String(rpcId) -> AbortController
+  const inflightRpcControllers = new Map();
 
   function getViewState(viewId) {
     const key = String(viewId || 'default-view').slice(0, 128);
     let st = viewStates.get(key);
     if (!st) {
-      st = { conversationId: '', safetyProfile };
+      st = { conversationId: '', safetyProfile, activeController: null, activeConversationId: '' };
       viewStates.set(key, st);
     }
     return st;
@@ -217,7 +219,7 @@ export function createMcpServer({
     },
   ];
 
-  async function handleToolCall(name, args = {}) {
+  async function handleToolCall(name, args = {}, { signal: rpcSignal = null } = {}) {
     if (name === 'open_ghost_pane') {
       const conversations = discoverDesktopConversations({ stateDir, antigravityBaseDir });
       const initialCid =
@@ -271,11 +273,23 @@ export function createMcpServer({
 
     if (name === 'ghost_cancel') {
       const st = getViewState(args.viewId);
-      const cid = String(args.conversationId || st.conversationId || '').trim();
-      const canceled = cid ? predictor.cancel(cid) : 0;
+      const requestedCid = String(args.conversationId || '').trim();
+      const targetCid = requestedCid || st.activeConversationId || st.conversationId || '';
+      let canceled = 0;
+      if (
+        st.activeController &&
+        !st.activeController.signal.aborted &&
+        (!requestedCid || !st.activeConversationId || st.activeConversationId === requestedCid)
+      ) {
+        const ctrl = st.activeController;
+        st.activeController = null;
+        st.activeConversationId = '';
+        ctrl.abort(new Error('Canceled by view'));
+        canceled = 1;
+      }
       return {
         content: [{ type: 'text', text: `Canceled ${canceled} in-flight prediction(s).` }],
-        structuredContent: { canceled, conversationId: cid },
+        structuredContent: { canceled, conversationId: targetCid },
       };
     }
 
@@ -296,6 +310,7 @@ export function createMcpServer({
       ) {
         st.safetyProfile = args.safetyProfile;
       }
+      const activeProfile = st.safetyProfile;
 
       // Always resolve transcript strictly inside Desktop antigravity/brain/<cid>/ (ignore metadata paths).
       let transcriptPath;
@@ -316,7 +331,7 @@ export function createMcpServer({
             conversationId: cid,
             suggestion: '',
             reason: 'transcript_not_found',
-            safetyProfile: st.safetyProfile,
+            safetyProfile: activeProfile,
             model: predictor.model,
             cached: false,
             latencyMs: 0,
@@ -324,11 +339,32 @@ export function createMcpServer({
         };
       }
 
-      const result = await predictor.predict({
-        conversationId: cid,
-        transcriptPath,
-        profile: st.safetyProfile,
-      });
+      // Abort any previous in-flight prediction owned by THIS view only.
+      if (st.activeController && !st.activeController.signal.aborted) {
+        st.activeController.abort(new Error('Superseded by newer view prediction'));
+      }
+      const viewController = new AbortController();
+      st.activeController = viewController;
+      st.activeConversationId = cid;
+      const combinedSignal =
+        rpcSignal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([viewController.signal, rpcSignal])
+          : viewController.signal;
+
+      let result;
+      try {
+        result = await predictor.predict({
+          conversationId: cid,
+          transcriptPath,
+          profile: activeProfile,
+          signal: combinedSignal,
+        });
+      } finally {
+        if (st.activeController === viewController) {
+          st.activeController = null;
+          st.activeConversationId = '';
+        }
+      }
 
       return {
         content: [
@@ -342,7 +378,7 @@ export function createMcpServer({
           suggestion: result.ok && result.suggestion ? result.suggestion : '',
           status: result.status,
           reason: result.reason || '',
-          safetyProfile: st.safetyProfile,
+          safetyProfile: activeProfile,
           model: result.model || predictor.model,
           cached: Boolean(result.cached),
           latencyMs: result.latencyMs || 0,
@@ -358,8 +394,24 @@ export function createMcpServer({
     const { id, method, params = {} } = msg;
     const isNotification = id === undefined || id === null;
 
-    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+    if (method === 'notifications/initialized') {
       return null;
+    }
+    if (method === 'notifications/cancelled') {
+      const targetId = params?.requestId;
+      if (targetId !== undefined && targetId !== null) {
+        const ctrl = inflightRpcControllers.get(targetId);
+        if (ctrl && !ctrl.signal.aborted) {
+          ctrl.abort(new Error(String(params?.reason || 'RPC request cancelled')));
+        }
+      }
+      return null;
+    }
+
+    const hasRpcId = !isNotification;
+    const rpcController = hasRpcId ? new AbortController() : null;
+    if (hasRpcId && rpcController) {
+      inflightRpcControllers.set(id, rpcController);
     }
 
     try {
@@ -407,7 +459,9 @@ export function createMcpServer({
       } else if (method === 'tools/list') {
         result = { tools };
       } else if (method === 'tools/call') {
-        result = await handleToolCall(params.name, params.arguments || {});
+        result = await handleToolCall(params.name, params.arguments || {}, {
+          signal: rpcController?.signal ?? null,
+        });
       } else {
         throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
       }
@@ -424,11 +478,28 @@ export function createMcpServer({
           message: err?.message || 'Internal error',
         },
       };
+    } finally {
+      if (hasRpcId && inflightRpcControllers.get(id) === rpcController) {
+        inflightRpcControllers.delete(id);
+      }
     }
   }
 
   async function dispose() {
+    for (const st of viewStates.values()) {
+      if (st.activeController && !st.activeController.signal.aborted) {
+        st.activeController.abort(new Error('MCP server disposed'));
+      }
+      st.activeController = null;
+      st.activeConversationId = '';
+    }
     viewStates.clear();
+    for (const ctrl of inflightRpcControllers.values()) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new Error('MCP server disposed'));
+      }
+    }
+    inflightRpcControllers.clear();
     if (!engine && typeof predictor.dispose === 'function') {
       await predictor.dispose();
     }
