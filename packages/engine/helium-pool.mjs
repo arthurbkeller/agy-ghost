@@ -833,7 +833,8 @@ export class HeliumWorkerPool {
       worker.busy = true;
       worker.lastUsedAt = Date.now();
       try {
-        const result = await this._sendTurn(worker, request.fullPrompt, { signal });
+        const promptText = worker.turns === 0 ? request.fullPrompt : (request.userPrompt || request.fullPrompt);
+        const result = await this._sendTurn(worker, promptText, { signal });
         worker.turns++;
         this.stats.turns++;
         worker.lastUsedAt = Date.now();
