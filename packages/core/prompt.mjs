@@ -108,20 +108,31 @@ export function projectTailV1(input, opts = {}) {
           ...(input?.lastAssistant ? [{ role: 'assistant', text: input.lastAssistant }] : []),
         ];
 
-  const clean = [];
-  let truncated = false;
+  const merged = [];
   for (const item of rawTurns) {
     const role = normalizeRole(item);
     if (!role) continue;
     const rawText = typeof item.text === 'string' ? item.text : typeof item.content === 'string' ? item.content : '';
     if (!rawText.trim()) continue;
+    if (role === 'assistant' && merged.length > 0 && merged[merged.length - 1].role === 'assistant') {
+      merged[merged.length - 1].text += `\n\n${rawText}`;
+    } else {
+      merged.push({ role, text: rawText });
+    }
+  }
+
+  const recent = merged.slice(-maxTurns);
+  const clean = [];
+  let truncated = false;
+  for (let i = 0; i < recent.length; i++) {
+    const { role, text: rawText } = recent[i];
     const limit = role === 'user' ? maxUserChars : maxAssistantChars;
     const res = sanitizeProse(rawText, limit);
     if (res.truncated) truncated = true;
     if (res.text) clean.push({ role, text: res.text });
   }
 
-  const turns = clean.slice(-maxTurns);
+  const turns = clean;
   let lastUser = '';
   let lastAssistant = '';
   for (const t of turns) {
