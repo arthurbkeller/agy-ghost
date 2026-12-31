@@ -210,6 +210,7 @@ describe('HeliumWorkerPool isolation, watchdog, permissions, and orphan cleanup'
       // Verify stateDir (0700), settings (0600), and per-PID journal (0600) permissions
       const dirMode = (await stat(stateDir)).mode & 0o777;
       const settingsMode = (await stat(join(stateDir, 'deny-all-settings.json'))).mode & 0o777;
+      assert.ok(await pool.journal.hasOwnedSession(resA1.cliConversationId), 'The journal must record the active session');
       const journalMode = (await stat(pool.journal.filePath)).mode & 0o777;
       assert.equal(dirMode, 0o700);
       assert.equal(settingsMode, 0o600);
