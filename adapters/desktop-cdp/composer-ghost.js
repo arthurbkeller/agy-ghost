@@ -79,7 +79,7 @@
     const paneStates = new Map(), composingEditors = new Set(), imeSettleTimers = new Map(), dwellTimers = new Map();
     const dismissedFingerprints = new Set(), noneFingerprints = new Set(), suggestionCache = new Map(), inflightByReqId = new Map(), bgInflightByReqId = new Map();
     const createdOverlays = new Set(), pendingRafs = new Set();
-    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 250;
+    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 80;
     const loadingDelayMs = typeof env.loadingDelayMs === 'number' ? env.loadingDelayMs : 120;
     const inflightTimeoutMs = typeof env.inflightTimeoutMs === 'number' ? env.inflightTimeoutMs : 38000;
     const noticeDurationMs = typeof env.noticeDurationMs === 'number' ? env.noticeDurationMs : 8000;

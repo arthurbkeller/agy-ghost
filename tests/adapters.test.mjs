@@ -2465,3 +2465,18 @@ test('Mock-host execution of real MCP Side Pane app.html prevents draft overwrit
   assert.equal(els.get('predict-btn').disabled, true);
 });
 
+test('Default composer idleDwellMs triggers prediction promptly (~80ms) without 250ms stall', async () => {
+  const h = createGhostHarness();
+  h.makePane({ cid: 'conv-fast-dwell-1234' });
+  const rt = h.mount();
+  try {
+    assert.equal(h.requests.filter((r) => r.action === 'predict').length, 0);
+    await new Promise((r) => setTimeout(r, 150));
+    const predicts = h.requests.filter((r) => r.action === 'predict');
+    assert.equal(predicts.length, 1);
+    assert.equal(predicts[0].conversationId, 'conv-fast-dwell-1234');
+  } finally {
+    rt.cleanup();
+  }
+});
+
