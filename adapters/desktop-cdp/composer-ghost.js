@@ -35,6 +35,106 @@
   const NON_MAIN_SEL = `${SIDE_BOX_SEL}, ${SIDE_COMP_SEL}, ${SUB_COMP_SEL}, ${SUB_CONV_SEL}, ${SUB_BOX_SEL}`;
   const VALID_CID_RE = /^[A-Za-z0-9_-]{8,128}$/;
   const PLACEHOLDER_CID_RE = /^(?:conversation|new|draft|empty|none|null|undefined|unknown|placeholder|default|pending)$/i;
+  const MAX_PAYLOAD_BYTES = 24 * 1024;
+
+  const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  const utf8ByteLength = (str) => {
+    if (utf8Encoder) return utf8Encoder.encode(str).length;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code <= 0x7f) bytes += 1;
+      else if (code <= 0x7ff) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+        else bytes += 3;
+      } else bytes += 3;
+    }
+    return bytes;
+  };
+  const safeHead = (str, maxUnits) => {
+    if (maxUnits <= 0 || !str) return '';
+    if (str.length <= maxUnits) return str;
+    let end = maxUnits;
+    const c = str.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+    return str.slice(0, end);
+  };
+  const safeTail = (str, maxUnits) => {
+    if (maxUnits <= 0 || !str) return '';
+    if (str.length <= maxUnits) return str;
+    let start = str.length - maxUnits;
+    const c = str.charCodeAt(start);
+    if (c >= 0xdc00 && c <= 0xdfff) start++;
+    return str.slice(start);
+  };
+  const clipMiddleSafe = (str, maxUnits) => {
+    if (str.length <= maxUnits) return str;
+    if (maxUnits < 16) return safeTail(str, maxUnits);
+    const headLen = Math.min(1200, Math.floor((maxUnits - 5) * 0.22));
+    const tailLen = Math.max(1, maxUnits - headLen - 5);
+    return `${safeHead(str, headLen)}\n...\n${safeTail(str, tailLen)}`;
+  };
+  const fitPredictPayload = (payload, maxBytes = MAX_PAYLOAD_BYTES) => {
+    const p = {
+      ...payload,
+      turns: Array.isArray(payload.turns) ? payload.turns.map((t) => ({ role: t.role, text: String(t.text || '') })) : [],
+    };
+    const check = () => {
+      const s = JSON.stringify(p);
+      return utf8ByteLength(s) <= maxBytes ? s : null;
+    };
+    let fitted = check();
+    if (fitted) return fitted;
+    if (p.openingGoal) {
+      p.openingGoal = '';
+      fitted = check();
+      if (fitted) return fitted;
+    }
+    while (p.turns.length > 2) {
+      p.turns.shift();
+      fitted = check();
+      if (fitted) return fitted;
+    }
+    if (p.turns.length === 2 && p.turns[0].text.length > 300) {
+      p.turns[0].text = safeTail(p.turns[0].text, 300);
+      fitted = check();
+      if (fitted) return fitted;
+    }
+    if (p.turns.length > 0) {
+      const lastIdx = p.turns.length - 1;
+      const origLast = p.turns[lastIdx].text;
+      let lo = 0, hi = origLast.length, best = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        p.turns[lastIdx].text = clipMiddleSafe(origLast, mid);
+        const s = check();
+        if (s) { best = s; lo = mid + 1; }
+        else { hi = mid - 1; }
+      }
+      if (best) return best;
+      p.turns[lastIdx].text = '';
+    }
+    if (p.projectName) {
+      p.projectName = '';
+      fitted = check();
+      if (fitted) return fitted;
+    }
+    if (p.turns.length === 2) {
+      const origUser = p.turns[0].text;
+      let lo = 0, hi = origUser.length, best = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        p.turns[0].text = safeTail(origUser, mid);
+        const s = check();
+        if (s) { best = s; lo = mid + 1; }
+        else { hi = mid - 1; }
+      }
+      if (best) return best;
+    }
+    return null;
+  };
 
   const hashText = (str) => {
     let h = 2166136261;
@@ -79,7 +179,7 @@
     const paneStates = new Map(), composingEditors = new Set(), imeSettleTimers = new Map(), dwellTimers = new Map();
     const dismissedFingerprints = new Set(), noneFingerprints = new Set(), suggestionCache = new Map(), inflightByReqId = new Map(), bgInflightByReqId = new Map();
     const createdOverlays = new Set(), pendingRafs = new Set();
-    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 80;
+    const idleDwellMs = typeof env.idleDwellMs === 'number' ? env.idleDwellMs : 250;
     const loadingDelayMs = typeof env.loadingDelayMs === 'number' ? env.loadingDelayMs : 120;
     const inflightTimeoutMs = typeof env.inflightTimeoutMs === 'number' ? env.inflightTimeoutMs : 38000;
     const noticeDurationMs = typeof env.noticeDurationMs === 'number' ? env.noticeDurationMs : 8000;
@@ -274,7 +374,7 @@
     function extractProjectName() {
       try {
         const parts = String(doc.title || '').split(' - ').map((s) => s.trim()).filter(Boolean);
-        if (parts.length >= 3 && /antigravity/i.test(parts[parts.length - 1])) return parts[parts.length - 2].slice(0, 100);
+        if (parts.length >= 3 && /antigravity/i.test(parts[parts.length - 1])) return safeHead(parts[parts.length - 2], 100);
       } catch {}
       return '';
     }
@@ -316,14 +416,13 @@
       const recent = merged.slice(-6);
       const turns = recent.map((it, idx) => {
         const isLast = idx === recent.length - 1;
-        if (it.role === 'user') return { role: 'user', text: it.text.slice(-600) };
+        if (it.role === 'user') return { role: 'user', text: safeTail(it.text, 600) };
         const maxLen = isLast ? 6000 : 800;
-        const headLen = Math.min(1200, Math.floor((maxLen - 5) * 0.22));
-        const clipped = it.text.length <= maxLen ? it.text : `${it.text.slice(0, headLen)}\n...\n${it.text.slice(-(maxLen - headLen - 5))}`;
+        const clipped = clipMiddleSafe(it.text, maxLen);
         return { role: 'assistant', text: clipped };
       });
       const lastUserText = [...turns].reverse().find((t) => t.role === 'user')?.text || '';
-      const openingGoal = userCount <= 4 && firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 500) : '';
+      const openingGoal = userCount <= 4 && firstUser && firstUser.text !== lastUserText ? safeHead(firstUser.text, 500) : '';
       const fullDigest = `${merged.length}||${turns.map((t) => `${t.role}:${t.text}`).join('\n---\n')}`;
       return {
         fingerprint: `${hashText(pane.paneKey)}_${hashText(fullDigest)}`,
@@ -377,14 +476,32 @@
     function requestPrediction(pane, st, turn) {
       if (!turn || dismissedFingerprints.has(turn.fingerprint) || st.currentFingerprint === turn.fingerprint || st.inflightFingerprint === turn.fingerprint) return;
       if (suggestionCache.has(turn.fingerprint)) { clearPaneNotice(st); applyCandidates(st, turn.fingerprint, suggestionCache.get(turn.fingerprint)); return; }
-      cancelPaneInflight(pane, st);
-      clearPaneNotice(st);
       const ts = now();
       const requestId = `pred-${ts}-${++reqSeq}`;
+      const wireJson = fitPredictPayload({
+        requestId,
+        conversationId: pane.conversationId || '',
+        paneKey: pane.paneKey,
+        action: 'predict',
+        turns: turn.turns,
+        openingGoal: turn.openingGoal || '',
+        projectName: turn.projectName || '',
+      });
+      if (!wireJson) {
+        st.lastErrorFingerprint = turn.fingerprint;
+        st.noticeText = 'Ghost context too large';
+        st.noticeFingerprint = turn.fingerprint;
+        st.noticeUntil = ts + noticeDurationMs;
+        scheduleNoticeExpiry();
+        syncOverlays();
+        return;
+      }
+      cancelPaneInflight(pane, st);
+      clearPaneNotice(st);
       st.inflightReqId = requestId; st.inflightFingerprint = turn.fingerprint; st.loadingStartedAt = ts;
       inflightByReqId.set(requestId, { editor: pane.editor, paneKey: pane.paneKey, conversationId: pane.conversationId, fingerprint: turn.fingerprint });
       ensureLoadingTimer();
-      sendBinding({ requestId, conversationId: pane.conversationId || '', paneKey: pane.paneKey, action: 'predict', turns: turn.turns, openingGoal: turn.openingGoal || '', projectName: turn.projectName || '' });
+      if (!disposed) try { requestBinding(wireJson); } catch {}
       syncOverlays();
     }
     function retryPrediction(editor) {
@@ -510,10 +627,13 @@
     function validateLease(lease) {
       if (disposed || !lease || !lease.editor) return false;
       const st = paneStates.get(lease.editor);
-      if (!st || st.epoch !== lease.epoch || !isEditorFocused(lease.editor) || !isEditorEmpty(lease.editor) || isEditorComposing(lease.editor)) return false;
+      if (!st || st.epoch !== lease.epoch || st.currentFingerprint !== lease.fingerprint || !isEditorFocused(lease.editor) || !isEditorEmpty(lease.editor) || isEditorComposing(lease.editor)) return false;
       const livePane = discoverPanes().find((p) => p.editor === lease.editor);
-      return Boolean(livePane && livePane.paneKey === lease.paneKey && livePane.conversationId === lease.conversationId &&
-        !isPaneGenerating(livePane) && !hasNativeSuggestedBadge(livePane) && !hasOpenPopupInPane(livePane));
+      if (!livePane || livePane.paneKey !== lease.paneKey || livePane.conversationId !== lease.conversationId ||
+        isPaneGenerating(livePane) || hasNativeSuggestedBadge(livePane) || hasOpenPopupInPane(livePane)) return false;
+      const liveTurn = extractLatestTurn(livePane);
+      const isPushOnlyLease = typeof lease.fingerprint === 'string' && lease.fingerprint.endsWith(':push');
+      return isPushOnlyLease ? !liveTurn : Boolean(liveTurn && liveTurn.fingerprint === lease.fingerprint);
     }
 
     function acceptSuggestion(editor) {
@@ -572,7 +692,13 @@
       if (disposed) return;
       if (isSuperseded()) { cleanup(); return; }
       const panes = discoverPanes(), active = new Set(panes.map((p) => p.editor));
-      for (const ed of Array.from(paneStates.keys())) if (!active.has(ed)) { clearDwell(ed); paneStates.delete(ed); }
+      for (const ed of Array.from(paneStates.keys())) {
+        if (!active.has(ed)) {
+          clearDwell(ed);
+          cancelPaneInflight(null, paneStates.get(ed));
+          paneStates.delete(ed);
+        }
+      }
       for (const pane of panes) {
         const st = getOrCreateState(pane);
         if (st.paneKey !== pane.paneKey || st.conversationId !== pane.conversationId) {
@@ -708,26 +834,46 @@
         if (!match) continue;
         const st = getOrCreateState(pane);
         if (meta && st.inflightReqId === resp.requestId) { st.inflightReqId = ''; st.inflightFingerprint = ''; st.loadingStartedAt = 0; }
-        const fp = (meta && meta.fingerprint) || st.seenIdleFingerprint || `${pane.paneKey}:push`;
+        const liveTurn = extractLatestTurn(pane);
+        const liveFp = (liveTurn && liveTurn.fingerprint) || '';
+        let fp = '';
+        let isFresh = false;
+        if (hasReqId) {
+          fp = meta.fingerprint;
+          isFresh = Boolean(liveFp && fp === liveFp);
+        } else if (liveFp) {
+          // Requestless Stop-hook pushes carry no originating turn fingerprint: drop if DOM
+          // moved ahead of reconciled state so stale Turn A pushes never bind to Turn B.
+          if (st.seenIdleFingerprint && liveFp !== st.seenIdleFingerprint) continue;
+          fp = liveFp;
+          isFresh = true;
+        } else {
+          // If a previously observed turn disappeared from the DOM, drop stale pushes.
+          if (st.seenIdleFingerprint) continue;
+          fp = `${pane.paneKey}:push`;
+          isFresh = true;
+        }
         if (dismissedFingerprints.has(fp)) continue;
         if (candList.length > 0) {
           noneFingerprints.delete(fp);
           if (st.lastErrorFingerprint === fp) st.lastErrorFingerprint = '';
+          if (hasReqId) rememberCache(suggestionCache, fp, candList);
+          if (!isFresh) continue;
           clearPaneNotice(st);
-          rememberCache(suggestionCache, fp, candList);
         } else {
           const isTransient = resp.status === 'error' || resp.status === 'canceled' || /\b(?:canceled|aborted|error|timed?\s*out|timeout)\b/i.test(String(resp.reason || ''));
           if (isTransient) {
-            if (resp.status === 'error' || /\b(?:error|timed?\s*out|timeout)\b/i.test(String(resp.reason || ''))) {
+            if (isFresh && (resp.status === 'error' || /\b(?:error|timed?\s*out|timeout)\b/i.test(String(resp.reason || '')))) {
               st.lastErrorFingerprint = fp;
               st.noticeText = /\btimed?\s*out|timeout\b/i.test(String(resp.reason || '')) ? 'Ghost prediction timed out' : 'Ghost prediction unavailable';
               st.noticeFingerprint = fp;
               st.noticeUntil = now() + noticeDurationMs;
               scheduleNoticeExpiry();
             }
-          } else {
+          } else if (hasReqId) {
             rememberSet(noneFingerprints, fp);
           }
+          if (!isFresh) continue;
         }
         applyCandidates(st, fp, candList);
       }

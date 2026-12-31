@@ -13,12 +13,14 @@ import {
   CdpClient,
   CdpTargetSession,
   ISOLATED_WORLD_NAME,
+  MAX_BINDING_PAYLOAD_BYTES,
   parseDevToolsActivePort,
   validateBindingName,
   validateBindingPayload,
   validateDevToolsPortFile,
   validateLoopbackWsUrl,
 } from '../adapters/desktop-cdp/cdp-client.mjs';
+import { HeliumPredictorEngine } from '../packages/engine/index.mjs';
 import {
   AgyGhostDaemon,
   ensureStateDirAndToken,
@@ -2465,18 +2467,439 @@ test('Mock-host execution of real MCP Side Pane app.html prevents draft overwrit
   assert.equal(els.get('predict-btn').disabled, true);
 });
 
-test('Default composer idleDwellMs triggers prediction promptly (~80ms) without 250ms stall', async () => {
+test('Default composer idleDwellMs uses conservative 250ms baseline before predicting existing idle chats (P7)', async () => {
   const h = createGhostHarness();
-  h.makePane({ cid: 'conv-fast-dwell-1234' });
+  h.makePane({ cid: 'conv-baseline-dwell-1234' });
   const rt = h.mount();
   try {
     assert.equal(h.requests.filter((r) => r.action === 'predict').length, 0);
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.requests.filter((r) => r.action === 'predict').length, 0, 'Must not trigger before 250ms baseline dwell');
+    await new Promise((r) => setTimeout(r, 200));
     const predicts = h.requests.filter((r) => r.action === 'predict');
     assert.equal(predicts.length, 1);
-    assert.equal(predicts[0].conversationId, 'conv-fast-dwell-1234');
+    assert.equal(predicts[0].conversationId, 'conv-baseline-dwell-1234');
   } finally {
     rt.cleanup();
+  }
+});
+
+test('Composer budgets 6-turn multilingual UTF-8 payloads within MAX_BINDING_PAYLOAD_BYTES without splitting surrogates (R3)', async () => {
+  const h = createGhostHarness();
+  const pane = h.makePane({ cid: 'conv-cjk-utf8-1234' });
+  pane.userMsg.textContent = '文'.repeat(600);
+  pane.assistantMsg.textContent = '語'.repeat(800);
+  const seq = [
+    { role: 'user', text: '測'.repeat(600) },
+    { role: 'assistant', text: '試'.repeat(800) },
+    { role: 'user', text: '問'.repeat(600) },
+    { role: 'assistant', text: '😀'.repeat(200) + '漢'.repeat(5600) },
+  ];
+  for (const item of seq) {
+    const el = h.doc.createElement('div');
+    if (item.role === 'user') el.setAttribute('data-testid', 'user-message-content');
+    else el.setAttribute('data-markdown-root', 'true');
+    el.textContent = item.text;
+    pane.container.appendChild(el);
+  }
+  const rawPayloads = [];
+  const rt = h.mount({
+    idleDwellMs: 1,
+    requestFn: (raw) => {
+      rawPayloads.push(raw);
+    },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const predicts = rawPayloads.filter((raw) => JSON.parse(raw).action === 'predict');
+    assert.equal(predicts.length, 1);
+    const wireBytes = Buffer.byteLength(predicts[0], 'utf8');
+    assert.ok(wireBytes <= MAX_BINDING_PAYLOAD_BYTES, `Expected <= ${MAX_BINDING_PAYLOAD_BYTES} bytes, got ${wireBytes}`);
+    const validated = validateBindingPayload(predicts[0]);
+    assert.equal(validated.action, 'predict');
+    assert.ok(validated.turns.length >= 2);
+    // Verify no lone surrogate code units were introduced by slicing
+    for (const t of validated.turns) {
+      assert.equal(t.text.isWellFormed ? t.text.isWellFormed() : true, true);
+    }
+  } finally {
+    rt.cleanup();
+  }
+});
+
+test('Composer ignores stale-fingerprint delivery and rejects stale acceptance leases (C7)', async () => {
+  const h = createGhostHarness();
+  const pane = h.makePane({ cid: 'conv-stale-fp-1234' });
+  const rt = h.mount({ idleDwellMs: 5 });
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const req1 = h.requests.find((r) => r.action === 'predict');
+    assert.ok(req1);
+
+    // Assistant finishes a brand-new turn before req1 arrives
+    pane.assistantMsg.textContent = 'A completely different reply now.';
+    rt.reconcile();
+    const stBefore = rt.getPaneState(pane.editor);
+    const newFp = stBefore.seenIdleFingerprint;
+
+    // Deliver late response for req1 -> must NOT display stale suggestion over the newer turn
+    rt.deliverSuggestion({
+      requestId: req1.requestId,
+      paneKey: req1.paneKey,
+      conversationId: req1.conversationId,
+      ok: true,
+      suggestion: 'Review the earlier stale turn',
+    });
+    const stAfter = rt.getPaneState(pane.editor);
+    assert.notEqual(stAfter.currentSuggestion, 'Review the earlier stale turn');
+    assert.equal(stAfter.seenIdleFingerprint, newFp);
+
+    // Even if a fresh suggestion was shown, changing the DOM turn invalidates validateLease
+    await new Promise((r) => setTimeout(r, 20));
+    const req2 = h.requests.filter((r) => r.action === 'predict').at(-1);
+    rt.deliverSuggestion({
+      requestId: req2.requestId,
+      paneKey: req2.paneKey,
+      conversationId: req2.conversationId,
+      ok: true,
+      suggestion: 'Fresh suggestion for turn 2',
+    });
+    pane.editor.focus();
+    const lease = {
+      epoch: stAfter.epoch,
+      paneKey: req2.paneKey,
+      conversationId: req2.conversationId,
+      fingerprint: stAfter.currentFingerprint,
+      editor: pane.editor,
+    };
+    assert.equal(rt.validateLease(lease), true);
+    pane.assistantMsg.textContent = 'Turn 3 arrived before paste fallback.';
+    assert.equal(rt.validateLease(lease), false);
+  } finally {
+    rt.cleanup();
+  }
+});
+
+test('Daemon request-scoped CDP cancel isolates views sharing conversationId and MCP isolates per-view and RPC cancels (C1, C2)', async () => {
+  const deferred = Promise.withResolvers();
+  let backendCalls = 0;
+  const sharedEngine = new HeliumPredictorEngine({
+    provider: 'agy',
+    voiceProfile: '',
+    backend: {
+      async predict() {
+        backendCalls++;
+        return deferred.promise;
+      },
+      async dispose() {},
+    },
+  });
+  const delivered = [];
+  const mockSession = {
+    targetId: 'tgt-1',
+    mountGeneration: 1,
+    async deliver(payload) {
+      delivered.push(payload);
+      return true;
+    },
+  };
+  const daemon = new AgyGhostDaemon({ engine: sharedEngine, logger() {} });
+  try {
+    const reqBase = {
+      action: 'predict',
+      conversationId: 'shared-conv-1234',
+      paneKey: 'main|shared-conv-1234',
+      turns: [{ role: 'assistant', text: 'Parser ready.' }],
+    };
+    const pA = daemon.handleCdpRequest({ ...reqBase, requestId: 'req-a', paneKey: 'main|shared-conv-1234' }, mockSession);
+    const pB = daemon.handleCdpRequest({ ...reqBase, requestId: 'req-b', paneKey: 'side|shared-conv-1234' }, mockSession);
+    assert.equal(backendCalls, 1);
+
+    await daemon.handleCdpRequest(
+      { action: 'cancel', requestId: 'req-a', conversationId: 'shared-conv-1234', paneKey: 'main|shared-conv-1234', turns: [] },
+      mockSession,
+    );
+    const resA = await pA;
+    assert.equal(resA.status, 'canceled');
+
+    deferred.resolve({ rawText: 'Run the unit tests', latencyMs: 8 });
+    const resB = await pB;
+    assert.equal(resB.status, 'ok');
+    assert.equal(resB.suggestion, 'Run the unit tests');
+    assert.equal(daemon.getOperationalStats().cdpDeliveredOk, 2);
+  } finally {
+    await daemon.stop();
+  }
+
+  // C2: MCP Side Pane isolates ghost_cancel per viewId and honors notifications/cancelled
+  const mcpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ghost-mcp-c2-'));
+  try {
+    const cid = 'mcp-shared-1234';
+    const tDir = path.join(mcpDir, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(tDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(tDir, 'transcript.jsonl'),
+      JSON.stringify({ role: 'user', text: 'Check tests' }) +
+        '\n' +
+        JSON.stringify({ role: 'assistant', text: 'All unit tests pass.' }) +
+        '\n',
+    );
+    const mcpDeferred = Promise.withResolvers();
+    const mcpEngine = new HeliumPredictorEngine({
+      provider: 'agy',
+      voiceProfile: '',
+      backend: {
+        async predict() {
+          return mcpDeferred.promise;
+        },
+        async dispose() {},
+      },
+    });
+    const server = createMcpServer({ engine: mcpEngine, stateDir: mcpDir, antigravityBaseDir: mcpDir });
+    try {
+      const callV1 = server.handleMessage({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'ghost_predict', arguments: { viewId: 'view-1', conversationId: cid } },
+      });
+      const callV2 = server.handleMessage({
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: { name: 'ghost_predict', arguments: { viewId: 'view-2', conversationId: cid } },
+      });
+      const callV3 = server.handleMessage({
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/call',
+        params: { name: 'ghost_predict', arguments: { viewId: 'view-3', conversationId: cid } },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Cancel view-1 via ghost_cancel -> must NOT cancel view-2 or view-3
+      const cancelRes = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 104,
+        method: 'tools/call',
+        params: { name: 'ghost_cancel', arguments: { viewId: 'view-1', conversationId: cid } },
+      });
+      assert.equal(cancelRes.result.structuredContent.canceled, 1);
+      assert.equal((await callV1).result.structuredContent.status, 'canceled');
+
+      // Cancel RPC 103 via JSON-RPC notifications/cancelled -> must NOT cancel view-2
+      await server.handleMessage({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 103, reason: 'User closed tab' },
+      });
+      assert.equal((await callV3).result.structuredContent.status, 'canceled');
+
+      // Change view-2's profile mid-flight -> response metadata must reflect the snapshotted profile
+      await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 105,
+        method: 'tools/call',
+        params: { name: 'ghost_set_profile', arguments: { viewId: 'view-2', safetyProfile: 'strict-catalog' } },
+      });
+
+      mcpDeferred.resolve({ rawText: 'Run the unit tests', latencyMs: 7 });
+      const resV2 = await callV2;
+      assert.equal(resV2.result.structuredContent.status, 'ok');
+      assert.equal(resV2.result.structuredContent.suggestion, 'Run the unit tests');
+      assert.equal(resV2.result.structuredContent.safetyProfile, 'constrained-open');
+
+      // C2-01 & C2-02: Distinct numeric vs string RPC IDs and cancel after failed rebind
+      const jobs2 = [];
+      const mcpEngine2 = new HeliumPredictorEngine({
+        provider: 'agy',
+        voiceProfile: '',
+        backend: {
+          predict(_s, _r, { signal }) {
+            const d = Promise.withResolvers();
+            jobs2.push({ d, signal });
+            signal.addEventListener('abort', () => d.reject(signal.reason));
+            return d.promise;
+          },
+          async dispose() {},
+        },
+      });
+      const server2 = createMcpServer({ engine: mcpEngine2, stateDir: mcpDir, antigravityBaseDir: mcpDir });
+      try {
+        const callNum = server2.handleMessage({
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: { name: 'ghost_predict', arguments: { viewId: 'v-num', conversationId: cid } },
+        });
+        const callStr = server2.handleMessage({
+          jsonrpc: '2.0',
+          id: '7',
+          method: 'tools/call',
+          params: { name: 'ghost_predict', arguments: { viewId: 'v-str', conversationId: cid } },
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        await server2.handleMessage({
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: 7 },
+        });
+        assert.equal((await callNum).result.structuredContent.status, 'canceled');
+
+        // Failed rebind to missing transcript must not strand v-str's active cancel
+        const missingRebind = await server2.handleMessage({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: { name: 'ghost_predict', arguments: { viewId: 'v-str', conversationId: 'missing-conv-9999' } },
+        });
+        assert.equal(missingRebind.result.structuredContent.reason, 'transcript_not_found');
+        const cancelAfterFail = await server2.handleMessage({
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: { name: 'ghost_cancel', arguments: { viewId: 'v-str' } },
+        });
+        assert.equal(cancelAfterFail.result.structuredContent.canceled, 1);
+        assert.equal((await callStr).result.structuredContent.status, 'canceled');
+      } finally {
+        await server2.dispose();
+        await mcpEngine2.dispose();
+      }
+    } finally {
+      await server.dispose();
+      await mcpEngine.dispose();
+    }
+  } finally {
+    fs.rmSync(mcpDir, { recursive: true, force: true });
+  }
+});
+
+test('Composer drops delayed requestless pushes after DOM turn change, rejects missing-turn leases, and preserves surrogate pairs in projectName (C7-01, C7-02, R3-01)', async () => {
+  const h = createGhostHarness();
+  const pane = h.makePane({ cid: 'conv-push-fresh-1234' });
+  h.doc.title = `Chat - ${'x'.repeat(99)}😀 - Antigravity`;
+  const rt = h.mount({ idleDwellMs: 1 });
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    const req = h.requests.find((r) => r.action === 'predict');
+    assert.ok(req);
+    assert.equal(req.projectName.isWellFormed ? req.projectName.isWellFormed() : true, true);
+
+    // C7-01: DOM advances from Turn A to Turn B before reconcile(); delayed requestless push from Turn A must be dropped
+    pane.assistantMsg.textContent = 'Reply B (brand new turn)';
+    rt.deliverSuggestion({
+      requestId: '',
+      paneKey: req.paneKey,
+      conversationId: req.conversationId,
+      ok: true,
+      suggestion: 'Stale suggestion from Turn A',
+    });
+    rt.reconcile();
+    let inserted = '';
+    pane.editor.addEventListener('beforeinput', (ev) => { inserted = ev.data; });
+    pane.editor.focus();
+    assert.equal(rt.acceptSuggestion(pane.editor), false);
+    assert.equal(inserted, '');
+
+    // C7-02: Removing assistant turn invalidates fingerprinted lease
+    await new Promise((r) => setTimeout(r, 15));
+    const reqB = h.requests.filter((r) => r.action === 'predict').at(-1);
+    rt.deliverSuggestion({
+      requestId: reqB.requestId,
+      paneKey: reqB.paneKey,
+      conversationId: reqB.conversationId,
+      ok: true,
+      suggestion: 'Valid suggestion for Turn B',
+    });
+    const stB = rt.getPaneState(pane.editor);
+    const leaseB = {
+      epoch: stB.epoch,
+      paneKey: reqB.paneKey,
+      conversationId: reqB.conversationId,
+      fingerprint: stB.currentFingerprint,
+      editor: pane.editor,
+    };
+    assert.equal(rt.validateLease(leaseB), true);
+    pane.assistantMsg.remove();
+    assert.equal(rt.validateLease(leaseB), false);
+  } finally {
+    rt.cleanup();
+  }
+});
+
+test('CdpTargetSession retries queued top-frame navigation after a failed remount and syncTargets evicts broken sessions (C1-01)', async () => {
+  let worldsCreated = 0;
+  class RemountMockWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this._listeners = new Map();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this._emit('open', {});
+      });
+    }
+    addEventListener(t, fn) {
+      if (!this._listeners.has(t)) this._listeners.set(t, new Set());
+      this._listeners.get(t).add(fn);
+    }
+    _emit(t, ev) {
+      for (const fn of this._listeners.get(t) || []) fn(ev);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        if (msg.method === 'Page.getFrameTree') {
+          this._emit('message', { data: JSON.stringify({ id: msg.id, result: { frameTree: { frame: { id: 'top-frame' } } } }) });
+        } else if (msg.method === 'Page.createIsolatedWorld') {
+          worldsCreated++;
+          this._emit('message', { data: JSON.stringify({ id: msg.id, result: { executionContextId: worldsCreated } }) });
+        } else {
+          this._emit('message', { data: JSON.stringify({ id: msg.id, result: { result: { value: 1 } } }) });
+        }
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this._emit('close', {});
+    }
+  }
+
+  const client = new CdpClient({ WebSocketImpl: RemountMockWS, runtimeScript: 'void 0', pollIntervalMs: 0 });
+  client.discoverTargets = async () => [{ id: 'page-1', wsUrl: 'ws://127.0.0.1:54321/devtools/page/1' }];
+  try {
+    assert.equal(await client.syncTargets(), 1);
+    const session = client.sessions.get('page-1');
+    assert.equal(worldsCreated, 1);
+
+    // First navigation fails mid-mount while a second navigation arrives -> second navigation MUST still mount!
+    const nav = () =>
+      session.ws._emit('message', {
+        data: JSON.stringify({ method: 'Page.frameNavigated', params: { frame: { id: 'top-frame' } } }),
+      });
+    const origSend = session.send.bind(session);
+    const failGate = Promise.withResolvers();
+    session.send = () => failGate.promise;
+    nav();
+    session.send = origSend;
+    nav();
+    failGate.reject(new Error('frame navigated away'));
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(worldsCreated, 2, 'Queued navigation must be consumed after earlier remount fails');
+    assert.equal(session._remountPending, false);
+    assert.equal(session.isolatedContextId, 2);
+
+    // If a standalone remount fails with no newer navigation, isolatedContextId clears and syncTargets recovers cleanly
+    session.send = () => Promise.reject(new Error('frame broken'));
+    nav();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(session.isolatedContextId, null);
+    assert.equal(await client.syncTargets(), 1);
+    assert.equal(worldsCreated, 3, 'syncTargets must evict session with null isolatedContextId and reattach cleanly');
+  } finally {
+    await client.dispose();
   }
 });
 

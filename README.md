@@ -14,7 +14,7 @@ Independent, zero-runtime-dependency **Gemini Helium (`gemini-helium-low`)** inl
 - **Experimental Zero-CDP MCP App Side Pane:** Independent plugin built on Antigravity's MCP Apps (`aux_pane`) interface with per-view prediction source binding, `PreInvocation`/`Stop` hooks, and an **Edit & Send** Quick Composer (`Send to Owning Chat` always targets the chat that owns the side pane). Not yet field-tested inside live Antigravity Desktop.
 - **Zero External npm Dependencies:** Pure Node.js `>=22.13` built-ins (`WebSocket`, `fetch`, `crypto`, `node:test`), `<400 LOC` pure core (`packages/core/`), Apache-2.0 licensed.
 
-The composer combines fragments of the latest assistant reply and keeps up to 6,000 characters. After four user turns it drops the opening goal. Predictions favor the next step in the current plan. Existing idle chats wait 80 ms before requesting a prediction.
+The composer combines fragments of the latest assistant reply and keeps up to 6,000 characters. After four user turns it drops the opening goal. Predictions favor the next step in the current plan. Existing idle chats wait 250 ms before requesting a prediction.
 
 ## Live Runtime Demo
 
