@@ -269,6 +269,17 @@ describe('validateSuggestion dual safety profile', () => {
         'Hit Enter if you want to send it.\n\nWould you like me to run agy-ghost doctor to verify health metrics, tweak the ghost text styling, or prepare the initial local Git commit?',
     });
     assert.equal(optionPick.ok, true, `Expected option pick allowed, got ${optionPick.reason}`);
+
+    const planFollow = validateSuggestion('Update composer-ghost.js to coalesce assistant blocks and raise the cap', {
+      lastAssistant: [
+        'I audited the truncation pipeline.',
+        '',
+        '### Action Plan',
+        '1. Update composer-ghost.js to coalesce assistant blocks and raise the cap to 6000 chars.',
+        '2. Add regression tests for multi-fragment turns.',
+      ].join('\n'),
+    });
+    assert.equal(planFollow.ok, true, `Expected action-plan Step 1 follow-up allowed, got ${planFollow.reason}`);
   });
 
   it('validates multi-line ranked candidates independently, dropping unsafe lines while preserving clean angles', () => {

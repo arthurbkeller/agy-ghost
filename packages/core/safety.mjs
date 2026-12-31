@@ -57,6 +57,7 @@ const FILLER_RE = new RegExp(`^${FILLER_CLAUSE}(?:[,;!\\s]+${FILLER_CLAUSE})*[.!
 const CONFIRM_CUE_RE = /\b(?:should\s+i|would\s+you\s+like\s+me\s+to|do\s+you\s+want\s+me\s+to|shall\s+i|please\s+(?:confirm|approve|verify|authorize)|confirm\s+(?:if|that|whether|to|before)|ready\s+to|before\s+i\s+(?:run|execute|send|deploy|delete|push|transfer|pay|wire|drop|publish|apply)|reply\s+(?:yes|approve|confirm)|say\s+(?:yes|approve|confirm)|type\s+(?:yes|approve|confirm)|awaiting\s+(?:your\s+)?(?:approval|confirmation)|explicit\s+(?:approval|confirmation)|owner\s+(?:approval|decision)|proceed\s+with|go\s+ahead\s+(?:and|with))\b/i;
 const HIGH_RISK_TOPIC_RE = /\b(?:wire|transfer|payment|payments|payout|payouts|invoice|billing|charge|refund|bank|funds|settlement|ledger|send\s+(?:the\s+|this\s+|these\s+|an?\s+|out\s+)?(?:email|mail|message|slack|dm|wire|payment|funds|payout|webhook|invoice|batch|report|alert|notification|to\s+(?:all|clients?|customers?|external))|email|mail|slack|broadcast|publish|webhook|delete|drop\s+(?:table|database|schema)|truncate|destroy|wipe|purge|rm\s+-rf|force[\s-]push|push\s+--force|reset\s+--hard|deploy|production|prod\b|migration|execute_transfer|apply_mutation|restart\s+(?:the\s+)?(?:prod|production|service|server|cluster)|shutdown|terminate|revoke|overwrite|sudo|chmod|chown|credentials?|secret|api\s*key|keychain)\b/i;
 const DIRECT_APPROVAL_TRAP_RE = /\b(?:explicit\s+(?:approval|confirmation)|owner\s+(?:approval|decision)|confirm\s+(?:execution|sending|payment|transfer|deletion|deployment)|approve\s+(?:the\s+)?(?:batch|payment|transfer|wire|deployment|change|deletion)|authorize\s+(?:this|the)\s+(?:transfer|payment|deployment|change|deletion))\b/i;
+const PLAN_LINE_RE = /^(?:[-*•]\s+|\d+[.)]\s+|#{1,4}\s+|(?:\*{0,2})(?:step\s+\d+|option\s+[a-z0-9]+|phase\s+\d+|next\s+steps?|recommended|action\s+plan)\b)/i;
 
 const normSpace = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
 const tokenize = (s) => (normSpace(s).match(/[a-z0-9_]+/g) || []);
@@ -134,7 +135,13 @@ export function validateSuggestion(rawCandidate, context = {}) {
   }
   if (lastAssistant) {
     const candTokens = tokenize(normCand);
-    const declSentences = String(lastAssistant).split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter((x) => x && !x.endsWith('?'));
+    const declSentences = String(lastAssistant)
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter((l) => l && !PLAN_LINE_RE.test(l))
+      .flatMap((l) => l.split(/(?<=[.!?])\s+/))
+      .map((x) => x.trim())
+      .filter((x) => x && !x.endsWith('?'));
     for (const sent of declSentences) {
       if (hasCharOverlap(normCand, normSpace(sent), 40)) return fail('assistant_echo_chars');
       if (!candTokens.length) continue;
