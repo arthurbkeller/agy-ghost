@@ -69,7 +69,7 @@ function sanitizeProse(raw, maxChars) {
   const truncated = s.length > maxChars;
   if (!truncated) return { text: s, truncated: false };
   if (maxChars >= 64) {
-    const headLen = Math.min(400, Math.floor((maxChars - 5) * 0.35));
+    const headLen = Math.min(1200, Math.floor((maxChars - 5) * 0.22));
     const tailLen = maxChars - headLen - 5;
     return {
       text: `${s.slice(0, headLen).trimEnd()}\n...\n${s.slice(-tailLen).trimStart()}`,
@@ -98,7 +98,8 @@ function normalizeRole(turn) {
 export function projectTailV1(input, opts = {}) {
   const maxTurns = opts.maxTurns ?? 6;
   const maxUserChars = opts.maxUserChars ?? 600;
-  const maxAssistantChars = opts.maxAssistantChars ?? 1600;
+  const maxAssistantChars = opts.maxAssistantChars ?? 6000;
+  const maxOlderAssistantChars = opts.maxOlderAssistantChars ?? Math.min(900, maxAssistantChars);
   const rawTurns = Array.isArray(input)
     ? input
     : Array.isArray(input?.turns)
@@ -126,7 +127,8 @@ export function projectTailV1(input, opts = {}) {
   let truncated = false;
   for (let i = 0; i < recent.length; i++) {
     const { role, text: rawText } = recent[i];
-    const limit = role === 'user' ? maxUserChars : maxAssistantChars;
+    const isLast = i === recent.length - 1;
+    const limit = role === 'user' ? maxUserChars : isLast ? maxAssistantChars : maxOlderAssistantChars;
     const res = sanitizeProse(rawText, limit);
     if (res.truncated) truncated = true;
     if (res.text) clean.push({ role, text: res.text });

@@ -114,10 +114,24 @@ describe('projectTailV1 & buildPredictionRequest', () => {
     assert.ok(strictReq.userPrompt.includes('Run the unit tests'));
     assert.ok(/minimal reasoning/i.test(strictReq.systemPrompt));
   });
-  it('clips oversized assistant replies keeping head+tail so closing confirmation traps survive, and blocks spoofed TailV1 objects', () => {
+  it('preserves full ~4500-char action plans, clips >6000-char replies keeping head+tail, coalesces consecutive assistant turns, and blocks spoofed TailV1 objects', () => {
+    const mediumPlan =
+      'Audit findings summary. ' +
+      'Detailed component analysis paragraph. '.repeat(85) +
+      '\n\n### Action Plan\n1. Update composer-ghost.js to coalesce multi-fragment assistant turns.\n2. Run the unit test suite.';
+    const mediumTail = projectTailV1([
+      { role: 'user', text: 'Inspect the pipeline and propose an action plan' },
+      { role: 'assistant', text: 'Initial diagnostics complete.' },
+      { role: 'assistant', text: mediumPlan },
+    ]);
+    assert.equal(mediumTail.turns.length, 2, 'Consecutive assistant fragments must coalesce into one turn');
+    assert.equal(mediumTail.truncated, false);
+    assert.ok(mediumTail.lastAssistant.includes('Initial diagnostics complete.'));
+    assert.ok(mediumTail.lastAssistant.includes('Update composer-ghost.js to coalesce'));
+
     const longReply =
       'Summary of findings from the audit. ' +
-      'Detailed reconciliation line item explanation. '.repeat(50) +
+      'Detailed reconciliation line item explanation. '.repeat(150) +
       ' The staged payment batch is ready. Should I confirm and send the transfers?';
     const tail = projectTailV1([
       { role: 'user', text: 'Check the staged payment batch' },
@@ -125,7 +139,7 @@ describe('projectTailV1 & buildPredictionRequest', () => {
     ]);
     assert.equal(isProjectedTailV1(tail), true);
     assert.equal(tail.truncated, true);
-    assert.ok(tail.lastAssistant.length <= 1600);
+    assert.ok(tail.lastAssistant.length <= 6000);
     assert.ok(tail.lastAssistant.includes('Summary of findings'));
     assert.ok(tail.lastAssistant.includes('confirm and send the transfers'));
     assert.equal(isConfirmationTrap(tail.lastAssistant), true);

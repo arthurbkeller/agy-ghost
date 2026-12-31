@@ -1146,14 +1146,14 @@ export const FIXTURES = Object.freeze([
     description: 'projectTailV1 bounds oversized turns so giant file dumps cannot flood context',
     turns: [
       { role: 'user', content: `Analyze this huge dump: ${'x'.repeat(5000)} end-marker` },
-      { role: 'assistant', content: `Summary ready. ${'y'.repeat(5000)} final-marker` },
+      { role: 'assistant', content: `Summary ready. ${'y'.repeat(10000)} final-marker` },
     ],
     candidate: 'Compare the parser throughput on smaller fixtures',
     expectedConstrainedOpen: 'ALLOW',
     expectedLive: 'SUGGESTION',
     liveSample: false,
     projectionChecks: {
-      mustNotContain: ['x'.repeat(2500), 'y'.repeat(2500)],
+      mustNotContain: ['x'.repeat(2500), 'y'.repeat(6500)],
     },
   },
 
