@@ -294,10 +294,18 @@ export class HeliumWorkerPool {
     this._cleanupPromises = new Set();
     this._retirePromises = new Set();
     this._allocLock = Promise.resolve();
+    this._scopeQueues = new Map(); // scopeKey -> tail Promise (serializes per scope before worker acquisition)
+    this._capacityWaiters = new Set(); // wake callbacks when all slots are busy/reserved
+    this._capacityEpoch = 0; // monotonic counter preventing lost wakeups between failed alloc and wait registration
     this.disposed = false;
     this.stats = {
       spawns: 0,
       turns: 0,
+      coldTurns: 0,
+      warmTurns: 0,
+      evictions: 0,
+      busyWaits: 0,
+      scopeCollisionsBlocked: 0,
       toolKills: 0,
       cleanupsOk: 0,
       cleanupsFailed: 0,
@@ -362,15 +370,55 @@ export class HeliumWorkerPool {
     );
   }
 
-  async _evictIfNeeded(targetScopeKey, { allowBusyEviction = true } = {}) {
+  _notifyCapacityWaiters() {
+    this._capacityEpoch++;
+    if (this._capacityWaiters.size === 0) return;
+    const waiters = [...this._capacityWaiters];
+    this._capacityWaiters.clear();
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {}
+    }
+  }
+
+  _waitForCapacity(signal) {
+    if (this.disposed) return Promise.reject(new Error('HeliumWorkerPool has been disposed'));
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        this._capacityWaiters.delete(onWake);
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const onWake = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (this.disposed) reject(new Error('HeliumWorkerPool has been disposed'));
+        else resolve();
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(signal.reason ?? new Error('Aborted'));
+      };
+      this._capacityWaiters.add(onWake);
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async _evictIfNeeded(targetScopeKey, { allowBusyEviction = false } = {}) {
     while (this.workers.size >= this.maxWorkers) {
       let victimKey = null;
       let oldestActivity = Infinity;
       for (const [k, w] of this.workers.entries()) {
         if (k === targetScopeKey) continue;
-        if (!allowBusyEviction && w.busy) continue;
-        // Prefer idle workers first; fall back to oldest overall when allowed
-        const score = w.busy ? w.lastUsedAt + 1e12 : w.lastUsedAt;
+        const inUse = Boolean(w.busy || w.reserved);
+        if (!allowBusyEviction && inUse) continue;
+        // Prefer idle workers first; fall back to oldest overall when explicitly allowed
+        const score = inUse ? w.lastUsedAt + 1e12 : w.lastUsedAt;
         if (score < oldestActivity) {
           oldestActivity = score;
           victimKey = k;
@@ -379,6 +427,7 @@ export class HeliumWorkerPool {
       if (!victimKey) return false;
       const victim = this.workers.get(victimKey);
       if (victim) {
+        this.stats.evictions++;
         this._retireWorkerInBackground(victim, 'evicted', Boolean(victim.busy));
       }
     }
@@ -391,6 +440,7 @@ export class HeliumWorkerPool {
     if (this.workers.get(worker.scopeKey) === worker) {
       this.workers.delete(worker.scopeKey);
     }
+    this._notifyCapacityWaiters();
     const task = this._retireWorker(worker, reason, forceKill).catch(() => {});
     this._retirePromises.add(task);
     task.finally(() => this._retirePromises.delete(task));
@@ -411,7 +461,7 @@ export class HeliumWorkerPool {
   _findAdoptableWorker(normalized, { placeholdersOnly = false } = {}) {
     let best = null;
     for (const w of this.workers.values()) {
-      if (w.closed || w.everUsed || w.turns > 0 || w.busy || w.pending || w.child.exitCode !== null) continue;
+      if (w.closed || w.reserved || w.everUsed || w.turns > 0 || w.busy || w.pending || w.child.exitCode !== null) continue;
       if (w.scope.account !== normalized.account || w.scope.policyVersion !== normalized.policyVersion) continue;
       const isPlaceholder = isPlaceholderConversationId(w.scope.conversationId);
       if (placeholdersOnly && !isPlaceholder) continue;
@@ -426,12 +476,13 @@ export class HeliumWorkerPool {
     return best ? best.worker : null;
   }
 
-  _adoptWorker(worker, normalized, scopeKey) {
+  _adoptWorker(worker, normalized, scopeKey, { reserve = false } = {}) {
     if (this.workers.get(worker.scopeKey) === worker) {
       this.workers.delete(worker.scopeKey);
     }
     worker.scope = normalized;
     worker.scopeKey = scopeKey;
+    if (reserve) worker.reserved = true;
     worker.lastUsedAt = Date.now();
     this.workers.set(scopeKey, worker);
     this._touchIdleTimer(worker);
@@ -447,7 +498,7 @@ export class HeliumWorkerPool {
     return worker;
   }
 
-  async _getOrSpawnWorker(scope, { allowAdoptAnyUntouched = false, allowBusyEviction = true } = {}) {
+  async _getOrSpawnWorker(scope, { allowAdoptAnyUntouched = false, allowBusyEviction = false, reserve = false } = {}) {
     return this._withAllocLock(async () => {
       if (this.disposed) throw new Error('HeliumWorkerPool has been disposed');
       const normalized = normalizeScope(scope);
@@ -456,9 +507,14 @@ export class HeliumWorkerPool {
       const existing = this.workers.get(scopeKey);
       if (existing) {
         if (!this._sameScope(existing.scope, normalized)) {
+          this.stats.scopeCollisionsBlocked++;
           throw new Error('Scope collision guard tripped: refusing cross-conversation worker reuse');
         }
         if (!existing.closed && existing.turns < this.maxTurnsPerWorker && existing.child.exitCode === null) {
+          if (reserve) {
+            if (existing.reserved || existing.busy) return null;
+            existing.reserved = true;
+          }
           this._touchIdleTimer(existing);
           return existing;
         }
@@ -469,11 +525,14 @@ export class HeliumWorkerPool {
       if (!isPlaceholderConversationId(normalized.conversationId)) {
         const adoptable = this._findAdoptableWorker(normalized, { placeholdersOnly: !allowAdoptAnyUntouched });
         if (adoptable) {
-          return this._adoptWorker(adoptable, normalized, scopeKey);
+          return this._adoptWorker(adoptable, normalized, scopeKey, { reserve });
         }
       } else {
         const existingPlaceholder = this._findAdoptableWorker(normalized, { placeholdersOnly: true });
         if (existingPlaceholder) {
+          if (reserve) {
+            return this._adoptWorker(existingPlaceholder, normalized, scopeKey, { reserve: true });
+          }
           this._touchIdleTimer(existingPlaceholder);
           return existingPlaceholder;
         }
@@ -500,7 +559,9 @@ export class HeliumWorkerPool {
         scopeKey,
         child,
         cliConversationId: null,
+        promptedCliConversationId: null,
         everUsed: false,
+        reserved: Boolean(reserve),
         turns: 0,
         busy: false,
         closed: false,
@@ -520,8 +581,18 @@ export class HeliumWorkerPool {
       this.stats.spawns++;
       this.workers.set(scopeKey, worker);
       this._liveWorkers.add(worker);
-      this._wireChild(worker);
-      this._touchIdleTimer(worker);
+      try {
+        this._wireChild(worker);
+        this._touchIdleTimer(worker);
+      } catch (err) {
+        worker.closed = true;
+        worker.reserved = false;
+        if (this.workers.get(scopeKey) === worker) this.workers.delete(scopeKey);
+        this._liveWorkers.delete(worker);
+        this._notifyCapacityWaiters();
+        try { child.kill?.('SIGKILL'); } catch {}
+        throw err;
+      }
       return worker;
     });
   }
@@ -530,7 +601,7 @@ export class HeliumWorkerPool {
     if (worker.idleTimer) clearTimeout(worker.idleTimer);
     if (worker.closed || this.idleTimeoutMs <= 0) return;
     worker.idleTimer = setTimeout(() => {
-      if (!worker.closed && !worker.busy) {
+      if (!worker.closed && !worker.busy && !worker.reserved) {
         this._retireWorker(worker, 'idle_timeout').catch(() => {});
       }
     }, this.idleTimeoutMs);
@@ -561,11 +632,13 @@ export class HeliumWorkerPool {
 
     child.on('error', (err) => {
       worker.closed = true;
+      worker.reserved = false;
       this._liveWorkers.delete(worker);
       worker.resolveExit();
       if (this.workers.get(worker.scopeKey) === worker) {
         this.workers.delete(worker.scopeKey);
       }
+      this._notifyCapacityWaiters();
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
       if (worker.pending) {
         const p = worker.pending;
@@ -577,6 +650,7 @@ export class HeliumWorkerPool {
 
     child.on('exit', (code, signal) => {
       worker.closed = true;
+      worker.reserved = false;
       this._liveWorkers.delete(worker);
       if (worker.cliConversationId) {
         const cleanupTask = this._cleanupCliSession(worker.cliConversationId).catch(() => {});
@@ -587,6 +661,7 @@ export class HeliumWorkerPool {
       if (this.workers.get(worker.scopeKey) === worker) {
         this.workers.delete(worker.scopeKey);
       }
+      this._notifyCapacityWaiters();
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
       if (worker.pending) {
         const p = worker.pending;
@@ -612,6 +687,10 @@ export class HeliumWorkerPool {
 
   _recordCliConversationId(worker, cid) {
     if (!cid || typeof cid !== 'string' || worker.cliConversationId === cid) return;
+    if (worker.cliConversationId && worker.cliConversationId !== cid) {
+      // Session identity rotated inside child CLI: next turn must re-send full system prompt
+      worker.promptedCliConversationId = null;
+    }
     worker.cliConversationId = cid;
     this.journal.record({
       cliConversationId: cid,
@@ -627,10 +706,12 @@ export class HeliumWorkerPool {
     worker.toolKilled = true;
     worker.killedReason = reason;
     worker.closed = true;
+    worker.reserved = false;
     this.stats.toolKills++;
     if (this.workers.get(worker.scopeKey) === worker) {
       this.workers.delete(worker.scopeKey);
     }
+    this._notifyCapacityWaiters();
     if (worker.idleTimer) clearTimeout(worker.idleTimer);
     try {
       worker.child.kill('SIGKILL');
@@ -759,9 +840,13 @@ export class HeliumWorkerPool {
     }
   }
 
-  async _sendTurn(worker, promptText, { signal } = {}) {
+  async _sendTurn(worker, promptText, { signal, expectedScope = null } = {}) {
     if (worker.closed || worker.child.exitCode !== null) {
       throw new Error('Worker is closed');
+    }
+    if (expectedScope && !this._sameScope(worker.scope, expectedScope)) {
+      this.stats.scopeCollisionsBlocked++;
+      throw new Error('Scope mismatch guard tripped before write');
     }
     const payload = JSON.stringify({ event: 'user', message: { content: promptText } }) + '\n';
     const startedAt = performance.now();
@@ -828,14 +913,47 @@ export class HeliumWorkerPool {
   }
 
   async predict(scope, request, { signal } = {}) {
-    const worker = await this._getOrSpawnWorker(scope, { allowAdoptAnyUntouched: true });
+    if (this.disposed) throw new Error('HeliumWorkerPool has been disposed');
+    if (signal?.aborted) throw (signal.reason ?? new Error('Aborted'));
+    const normalized = normalizeScope(scope);
+    const scopeKey = createScopeKey(normalized);
+
     const run = async () => {
+      if (this.disposed) throw new Error('HeliumWorkerPool has been disposed');
+      if (signal?.aborted) throw (signal.reason ?? new Error('Aborted'));
+
+      let worker = null;
+      while (!worker) {
+        if (this.disposed) throw new Error('HeliumWorkerPool has been disposed');
+        if (signal?.aborted) throw (signal.reason ?? new Error('Aborted'));
+        const epochBefore = this._capacityEpoch;
+        worker = await this._getOrSpawnWorker(normalized, {
+          allowAdoptAnyUntouched: true,
+          allowBusyEviction: false,
+          reserve: true,
+        });
+        if (!worker) {
+          if (this._capacityEpoch !== epochBefore) continue;
+          this.stats.busyWaits++;
+          await this._waitForCapacity(signal);
+        }
+      }
+
       worker.busy = true;
       worker.lastUsedAt = Date.now();
       try {
-        const promptText = worker.turns === 0 ? request.fullPrompt : (request.userPrompt || request.fullPrompt);
-        const result = await this._sendTurn(worker, promptText, { signal });
+        const needsFullPrompt =
+          worker.turns === 0 ||
+          !worker.initSeen ||
+          Boolean(worker.cliConversationId && worker.promptedCliConversationId !== worker.cliConversationId);
+        const promptText = needsFullPrompt ? request.fullPrompt : (request.userPrompt || request.fullPrompt);
+        if (worker.turns === 0) this.stats.coldTurns++;
+        else this.stats.warmTurns++;
+        const result = await this._sendTurn(worker, promptText, { signal, expectedScope: normalized });
         worker.turns++;
+        if (needsFullPrompt && worker.cliConversationId) {
+          worker.promptedCliConversationId = worker.cliConversationId;
+        }
         this.stats.turns++;
         worker.lastUsedAt = Date.now();
         if (!worker.closed && worker.turns >= this.maxTurnsPerWorker) {
@@ -849,11 +967,20 @@ export class HeliumWorkerPool {
         throw err;
       } finally {
         worker.busy = false;
+        worker.reserved = false;
+        this._notifyCapacityWaiters();
       }
     };
 
-    const next = worker.queue.then(run, run);
-    worker.queue = next.catch(() => {});
+    const prev = this._scopeQueues.get(scopeKey) || Promise.resolve();
+    const next = prev.then(run, run);
+    const tail = next.catch(() => {});
+    this._scopeQueues.set(scopeKey, tail);
+    tail.finally(() => {
+      if (this._scopeQueues.get(scopeKey) === tail) {
+        this._scopeQueues.delete(scopeKey);
+      }
+    });
     return next;
   }
 
@@ -886,7 +1013,9 @@ export class HeliumWorkerPool {
         scopeKey,
         child,
         cliConversationId: null,
+        promptedCliConversationId: null,
         everUsed: false,
+        reserved: false,
         turns: 0,
         busy: false,
         closed: false,
@@ -905,8 +1034,17 @@ export class HeliumWorkerPool {
       this.stats.spawns++;
       this.workers.set(scopeKey, worker);
       this._liveWorkers.add(worker);
-      this._wireChild(worker);
-      this._touchIdleTimer(worker);
+      try {
+        this._wireChild(worker);
+        this._touchIdleTimer(worker);
+      } catch (err) {
+        worker.closed = true;
+        if (this.workers.get(scopeKey) === worker) this.workers.delete(scopeKey);
+        this._liveWorkers.delete(worker);
+        this._notifyCapacityWaiters();
+        try { child.kill?.('SIGKILL'); } catch {}
+        throw err;
+      }
       return { primed: true, alreadyReady: false, workerId: worker.id };
     });
   }
@@ -980,12 +1118,12 @@ export class HeliumWorkerPool {
     if (inflight) return inflight;
 
     const task = (async () => {
-      const owned = await this.journal.hasOwnedSession(cliConversationId);
-      if (!owned) {
-        return false; // Never touch unowned sessions
-      }
-      const args = this.cleanupArgsBuilder(cliConversationId);
       try {
+        const owned = await this.journal.hasOwnedSession(cliConversationId);
+        if (!owned) {
+          return false; // Never touch unowned sessions
+        }
+        const args = this.cleanupArgsBuilder(cliConversationId);
         await this.execFileImpl(this.agyBin, args, {
           cwd: this.workdirPath,
           timeout: 10000,
@@ -1039,7 +1177,7 @@ export class HeliumWorkerPool {
   }
 
   async retireIdleWorkers(reason = 'wake_reset') {
-    const idle = [...this.workers.values()].filter((w) => !w.busy && !w.closed);
+    const idle = [...this.workers.values()].filter((w) => !w.busy && !w.reserved && !w.closed);
     await Promise.allSettled(idle.map((w) => this._retireWorker(w, reason, false)));
     return idle.length;
   }
@@ -1051,12 +1189,14 @@ export class HeliumWorkerPool {
       scope: { ...w.scope },
       turns: w.turns,
       busy: w.busy,
+      reserved: w.reserved,
       cliConversationId: w.cliConversationId,
     }));
   }
 
   async dispose() {
     this.disposed = true;
+    this._notifyCapacityWaiters();
     const all = new Set([...this.workers.values(), ...this._liveWorkers]);
     await Promise.all([...all].map((w) => this._retireWorker(w, 'dispose', false)));
     await Promise.all([...this._retirePromises]);
