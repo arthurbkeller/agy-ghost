@@ -311,7 +311,8 @@
       const lastItem = merged[merged.length - 1];
       if (!lastItem || lastItem.role !== 'assistant') return null;
 
-      const firstUser = merged.find((it) => it.role === 'user');
+      let firstUser = null, userCount = 0;
+      for (const it of merged) if (it.role === 'user') { if (!firstUser) firstUser = it; userCount++; }
       const recent = merged.slice(-6);
       const turns = recent.map((it, idx) => {
         const isLast = idx === recent.length - 1;
@@ -321,7 +322,7 @@
         return { role: 'assistant', text: clipped };
       });
       const lastUserText = [...turns].reverse().find((t) => t.role === 'user')?.text || '';
-      const openingGoal = firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 500) : '';
+      const openingGoal = userCount <= 4 && firstUser && firstUser.text !== lastUserText ? firstUser.text.slice(0, 500) : '';
       const fullDigest = `${merged.length}||${turns.map((t) => `${t.role}:${t.text}`).join('\n---\n')}`;
       return {
         fingerprint: `${hashText(pane.paneKey)}_${hashText(fullDigest)}`,
