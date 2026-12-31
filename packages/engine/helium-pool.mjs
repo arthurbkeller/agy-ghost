@@ -15,7 +15,7 @@ import { DEFAULT_MODEL } from '../core/index.mjs';
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_STATE_DIR = join(homedir(), '.gemini', 'antigravity', 'agy-ghost');
-export const DEFAULT_MAX_WORKERS = 3;
+export const DEFAULT_MAX_WORKERS = 6;
 export const DEFAULT_MAX_TURNS_PER_WORKER = 12;
 export const DEFAULT_IDLE_TIMEOUT_MS = 12 * 60 * 1000;
 export const DEFAULT_TURN_TIMEOUT_MS = 18000;
@@ -274,7 +274,7 @@ export class HeliumWorkerPool {
     this.model = options.model ?? DEFAULT_MODEL;
     this.effort = options.effort ?? null;
     this.stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
-    this.maxWorkers = Math.max(1, Math.min(options.maxWorkers ?? DEFAULT_MAX_WORKERS, 4));
+    this.maxWorkers = Math.max(1, Math.min(options.maxWorkers ?? DEFAULT_MAX_WORKERS, 8));
     this.maxTurnsPerWorker = options.maxTurnsPerWorker ?? DEFAULT_MAX_TURNS_PER_WORKER;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
